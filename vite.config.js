@@ -1,6 +1,6 @@
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -19,13 +19,17 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 3000) {
 // Race all candidates simultaneously; return first with valid HTML
 async function raceCandidates(candidates, validate, timeoutMs = 3000) {
   const tryOne = async (url) => {
-    const r = await fetchWithTimeout(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
+    const r = await fetchWithTimeout(
+      url,
+      {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
       },
-    }, timeoutMs);
+      timeoutMs
+    );
     if (!r.ok) throw new Error(`${r.status}`);
     const text = await r.text();
     if (!validate(text)) throw new Error('no match');
@@ -136,25 +140,36 @@ function codeforcesFetcherPlugin() {
   };
 }
 
-export default defineConfig({
-  plugins: [react(), codeforcesFetcherPlugin()],
-  resolve: {
-    alias: {
-      '@': path.resolve(__dirname, './src'),
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, __dirname, '');
+  const geminiKey = (env.VITE_GEMINI_API_KEY || env.GEMINI_API_KEY || '').trim();
+  const groqKey = (env.VITE_GROQ_API_KEY || env.GROQ_API_KEY || '').trim();
+
+  return {
+    envDir: __dirname,
+    plugins: [react(), codeforcesFetcherPlugin()],
+    define: {
+      'import.meta.env.VITE_GEMINI_API_KEY': JSON.stringify(geminiKey),
+      'import.meta.env.VITE_GROQ_API_KEY': JSON.stringify(groqKey),
     },
-  },
-  server: {
-    port: 5174,
-    proxy: {
-      '/api/leetcode': {
-        target: 'https://leetcode.com',
-        changeOrigin: true,
-        rewrite: () => '/graphql',
-        headers: {
-          Origin: 'https://leetcode.com',
-          Referer: 'https://leetcode.com/',
+    resolve: {
+      alias: {
+        '@': path.resolve(__dirname, './src'),
+      },
+    },
+    server: {
+      port: 5174,
+      proxy: {
+        '/api/leetcode': {
+          target: 'https://leetcode.com',
+          changeOrigin: true,
+          rewrite: () => '/graphql',
+          headers: {
+            Origin: 'https://leetcode.com',
+            Referer: 'https://leetcode.com/',
+          },
         },
       },
     },
-  },
+  };
 });

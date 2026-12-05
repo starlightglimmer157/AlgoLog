@@ -121,10 +121,16 @@ export const CORE_CATEGORY_DEFS = [
       'digit dp', 'bitmask dp', 'dp on trees', 'tree dp',
       'meet in the middle', 'meet-in-the-middle',
       'kadane', 'kadanes algorithm', "kadane's algorithm", 'maximum subarray',
+      // Consolidated DP sub-patterns that should appear as pill badges inside DP card
+      '0/1 knapsack', 'unbounded knapsack', 'longest increasing subsequence', 'lis',
+      'edit distance', 'minimum path sum', 'maximum path sum', 'coin change',
+      'house robber', 'palindromic substring', 'interleaving string',
+      'target sum', 'partition equal subset sum', 'word break',
     ],
     labelKeys: [
       'dynamic programming', 'dp', '1 d dynamic programming', '2 d dynamic programming',
       '1-d dynamic programming', '2-d dynamic programming', 'memoization', 'memoisation',
+      'kadane', 'kadanes algorithm', "kadane's algorithm", 'maximum subarray',
     ],
   },
   {

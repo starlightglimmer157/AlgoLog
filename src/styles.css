@@ -1691,10 +1691,17 @@ h2, h3 { font-family: var(--display); font-weight: 600; }
 .legend-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
 .legend-dot.solved { background: var(--sage); }
 .legend-dot.rev    { background: var(--gold); }
+.legend-dot.projected-overdue { background: #dc3545; }
 .cal-day-top { display: flex; justify-content: space-between; align-items: center; width: 100%; }
 .cal-rev-count { font-style: normal; font-size: 9.5px; font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--gold); background: rgba(210,153,34,0.13); padding: 1px 4px; border-radius: 3px; }
 .selected-cal-day { border-color: var(--sage) !important; box-shadow: inset 0 0 0 1px rgba(46,160,67,0.3); }
 .calendar-problem.revision-pill { background: rgba(210,153,34,0.11); color: #E3B341; border-left-color: var(--gold); }
+.calendar-problem.revision-pill.projected-overdue { 
+  background: rgba(220, 53, 69, 0.12); 
+  color: #dc3545; 
+  border-left-color: #dc3545;
+  font-weight: 600;
+}
 .cal-more-label { font-size: 9.5px; color: var(--muted); padding-left: 3px; font-family: var(--mono); }
 .day-inspector-panel { display: flex; flex-direction: column; gap: 12px; }
 .inspector-section { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--b0); }
@@ -2968,8 +2975,90 @@ h2, h3 { font-family: var(--display); font-weight: 600; }
 }
 .import-actions .secondary-btn, .import-actions .primary-btn { text-decoration: none; }
 
+/* ─── AI Insight Enhancements ───────────────────────────── */
+.ai-insight-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.ai-insight-actions .tertiary-btn {
+  background: var(--b0);
+  color: var(--muted);
+  padding: 4px 8px;
+  font-size: 11px;
+  border: 1px solid var(--b1);
+}
+
+.ai-insight-actions .tertiary-btn:hover {
+  background: var(--b1);
+  color: var(--ink);
+}
+
+.executive-summary {
+  margin-top: 12px;
+  padding: 10px;
+  background: var(--b0);
+  border-radius: var(--r-sm);
+  border-left: 3px solid var(--accent);
+}
+
+.executive-summary small {
+  color: var(--muted);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.executive-summary p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+/* ─── Smart Categorization ─────────────────────────────── */
+.categorizing-indicator {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--sunken);
+  border-radius: var(--r-sm);
+  font-size: 12px;
+  color: var(--muted);
+  border: 1px solid var(--b1);
+}
+
+.categorizing-indicator .spin {
+  animation: spin 1.2s linear infinite;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.header-actions .secondary-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ─── Review Queue Updates ─────────────────────────────── */
+.review-source-chip.scheduled {
+  background: var(--b0);
+  color: var(--muted);
+  border: 1px solid var(--b1);
+}
+
 @media (max-width: 720px) {
   .rec-list-grid { grid-template-columns: 1fr; }
   .planner-row { grid-template-columns: 18px minmax(0, 1fr) 88px; }
   .planner-row-state { display: none; }
+  .header-actions {
+    flex-direction: column;
+    align-items: flex-end;
+  }
 }

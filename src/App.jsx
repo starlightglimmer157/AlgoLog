@@ -2747,6 +2747,7 @@ function NotesModal({ problem: p, close, remove, saveNotes, saveInsight, openPra
   const [insight, setInsight] = useState(p.aiInsight || null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState('');
+  const [regenerateCount, setRegenerateCount] = useState(0);
   const autoInsightRequestedRef = useRef(false);
   const safeUrl = getSafeProblemUrl(p);
   const isMastered =
@@ -2764,9 +2765,48 @@ function NotesModal({ problem: p, close, remove, saveNotes, saveInsight, openPra
     try {
       const next = await generateProblemInsight(p);
       setInsight(next);
+      setRegenerateCount(prev => prev + 1);
       if (saveInsight) await saveInsight(p, next);
     } catch (err) {
       setAiError(err?.message || 'Solution summary is unavailable right now.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const retryWithAlternateModel = async () => {
+    setAiLoading(true);
+    setAiError('');
+    try {
+      // Force a fresh generation with different model selection
+      const next = await generateProblemInsight(p, { forceNew: true });
+      setInsight(next);
+      setRegenerateCount(prev => prev + 1);
+      if (saveInsight) await saveInsight(p, next);
+    } catch (err) {
+      setAiError(`Retry failed: ${err?.message || 'Please check your API keys and try again.'}`);
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const generateExecutiveSummary = async () => {
+    setAiLoading(true);
+    setAiError('');
+    try {
+      // Generate a more concise executive summary
+      const summary = await generateProblemInsight(p, { summaryMode: true });
+      setInsight(prev => ({
+        ...prev,
+        executiveSummary: summary.executiveSummary || 'No executive summary available.',
+        generatedAt: new Date().toISOString(),
+      }));
+      if (saveInsight) await saveInsight(p, {
+        ...p.aiInsight,
+        executiveSummary: summary.executiveSummary,
+      });
+    } catch (err) {
+      setAiError(`Summary generation failed: ${err?.message || 'Try again later.'}`);
     } finally {
       setAiLoading(false);
     }
@@ -2877,10 +2917,40 @@ function NotesModal({ problem: p, close, remove, saveNotes, saveInsight, openPra
                       ? `Cached ${new Date(insight.generatedAt).toLocaleString()}`
                       : 'Cached locally'}
                   </span>
-                  <button className="secondary-btn compact-btn" onClick={generateInsight} disabled={aiLoading}>
-                    <RefreshCw size={12} strokeWidth={1.5} className={aiLoading ? 'spin' : ''} /> Regenerate
-                  </button>
+                  <div className="ai-insight-actions">
+                    {regenerateCount > 0 && (
+                      <button 
+                        className="tertiary-btn compact-btn" 
+                        onClick={retryWithAlternateModel} 
+                        disabled={aiLoading}
+                        title="Retry with alternate AI model"
+                      >
+                        <RefreshCw size={11} strokeWidth={1.5} className={aiLoading ? 'spin' : ''} /> Alternate
+                      </button>
+                    )}
+                    <button 
+                      className="tertiary-btn compact-btn" 
+                      onClick={generateExecutiveSummary} 
+                      disabled={aiLoading}
+                      title="Generate executive summary"
+                    >
+                      <FileText size={11} strokeWidth={1.5} /> Summary
+                    </button>
+                    <button 
+                      className="secondary-btn compact-btn" 
+                      onClick={generateInsight} 
+                      disabled={aiLoading}
+                    >
+                      <RefreshCw size={12} strokeWidth={1.5} className={aiLoading ? 'spin' : ''} /> Regenerate
+                    </button>
+                  </div>
                 </div>
+                {insight.executiveSummary && (
+                  <div className="ai-insight-block executive-summary">
+                    <small>Executive Summary</small>
+                    <p>{insight.executiveSummary}</p>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="ai-insight-empty">

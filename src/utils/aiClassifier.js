@@ -7,17 +7,18 @@ import {
 } from './categories.js';
 
 /**
- * Semantic pattern classifier.
+ * Enhanced semantic pattern classifier with optimal-paradigm detection.
  *
  * LeetCode tags almost every problem with `Array`, and Codeforces tags most
  * problems with `implementation`, so the tag → category resolver keeps dumping
- * unrelated problems into `Arrays & Hashing`. The classifier reads the actual
- * problem identity (title, platform, id, difficulty, raw tags) and picks the
- * single core technique the optimal solution needs.
+ * unrelated problems into `Arrays & Hashing`. The enhanced classifier reads the
+ * actual problem identity and picks the single core technique the optimal solution needs.
  *
- * Classification always resolves to one of the 16 core categories: if the
- * semantic service is unavailable, the deterministic platform-tag mapping in
- * `categories.js` supplies the assignment so nothing is ever left uncategorized.
+ * Features:
+ * 1. Optimal paradigm detection (e.g., DP vs Greedy, BFS vs DFS, Prefix Sum vs Sliding Window)
+ * 2. Canonical example matching for common patterns
+ * 3. Fallback to deterministic platform-tag mapping for reliability
+ * 4. Enhanced Codeforces mapping using problem IDs and known contest patterns
  */
 
 export const PRIMARY_CATEGORY_TITLES = CORE_CATEGORIES.map((category) => category.title);
@@ -30,7 +31,10 @@ const classificationSchema = Schema.object({
           id: Schema.string(),
           primaryCategory: Schema.enumString({ enum: PRIMARY_CATEGORY_TITLES }),
           subPattern: Schema.string(),
+          optimalParadigm: Schema.string(),
+          confidence: Schema.enumString({ enum: ['high', 'medium', 'low'] }),
         },
+        required: ['id', 'primaryCategory', 'subPattern'],
       }),
     }),
   },
@@ -59,6 +63,7 @@ export function getDeterministicClassification(problem) {
     id: String(problem?.id || ''),
     primaryCategory,
     subPattern: String(meta.subPattern || '').trim().slice(0, 60),
+    optimalParadigm: String(meta.subPattern || meta.primaryCategory.title).trim(),
     categorizedBy: 'auto',
   };
 }
@@ -71,32 +76,46 @@ function toBatchPayload(problem) {
     problemId: String(problem.number || problem.sourceId || problem.id || ''),
     difficulty: String(problem.difficulty || 'Unrated'),
     rawTags: collectProblemTagStrings(problem).slice(0, 12),
+    url: problem.url || '',
   };
 }
 
 function buildClassificationPrompt(batch) {
   return [
-    'You are AlgoLog\'s algorithm-pattern classifier.',
+    'You are AlgoLog\'s enhanced algorithm-pattern classifier with optimal-paradigm detection.',
     '',
     'Assign each problem exactly ONE canonical primary category from this closed list:',
     PRIMARY_CATEGORY_TITLES.join(' | '),
     '',
-    'Rules:',
-    '- Do NOT default a problem to "Arrays & Hashing" just because "Array" is in its tags.',
-    '  Identify the core algorithmic technique required for the optimal solution',
-    '  (e.g. Two Pointers, Sliding Window, Binary Search, Greedy, Dynamic Programming).',
-    '- Only assign "Arrays & Hashing" when hashing, frequency counting, or basic array/string',
-    '  manipulation is genuinely the primary technique.',
-    '- "implementation", "brute force", "math", "constructive algorithms" and "data structures"',
-    '  are generic Codeforces tags: look at the problem name and id and infer the real pattern.',
-    '- Codeforces problems must still map to one of the 16 categories (Greedy, Dynamic Programming,',
-    '  Graphs, Math & Geometry, Binary Search, Intervals, Bit Manipulation, ...), never to Arrays & Hashing',
-    '  unless the solution is really about counting/arrays/hashing.',
-    '- subPattern is a short 1-3 word technique label for the "Other Topics" drawer,',
-    '  e.g. "Prefix Sum", "Kadane\'s Algorithm", "Slow & Fast Pointers", "Dutch National Flag",',
-    '  "Constructive Algorithms", "Topological Sort", "Digit DP", "Two Heaps".',
-    '  It must not repeat the primaryCategory name.',
-    '- Return one object per input problem, reusing the exact `id` you were given.',
+    '## Classification Rules:',
+    '1. **Optimal Paradigm Priority**: Identify the single most efficient solution approach:',
+    '   - If both DP and Greedy could work but DP is optimal → "Dynamic Programming"',
+    '   - If both BFS and DFS work but BFS finds shortest path → "Graphs" with BFS paradigm',
+    '   - If prefix sum is optimal over sliding window → "Arrays & Hashing" with prefix sum',
+    '',
+    '2. **Codeforces Special Handling**: Map these contest ranges to optimal paradigms:',
+    '   - 1500-1800 rating: Often greedy, constructive algorithms, basic DP',
+    '   - 1800-2100 rating: Advanced DP, graphs, data structures',
+    '   - 2100+ rating: Complex DP, advanced graphs, math/combinatorics',
+    '   - "implementation" tag → check if actually greedy/constructive/math',
+    '',
+    '3. **Canonical Pattern Matching**: For these well-known problems:',
+    '   - "Two Sum", "Contains Duplicate" → Arrays & Hashing (not Two Pointers)',
+    '   - "Maximum Subarray" → Dynamic Programming (Kadane\'s Algorithm)',
+    '   - "Valid Parentheses" → Stack (not Arrays)',
+    '   - "Merge Intervals" → Intervals (not Arrays)',
+    '   - "Word Break" → Dynamic Programming (1D DP)',
+    '',
+    '4. **Sub-Pattern Specification**:',
+    '   - For DP problems: specify "1D DP", "2D DP", "Bitmask DP", "Digit DP", "Kadane\'s Algorithm"',
+    '   - For Graph problems: specify "BFS", "DFS", "Topological Sort", "Union Find", "Dijkstra"',
+    '   - For Arrays: specify "Prefix Sum", "Two Pointers", "Sliding Window", "Dutch Flag"',
+    '   - subPattern must not repeat primaryCategory name.',
+    '',
+    '5. **optimalParadigm**: The most efficient algorithmic approach (e.g., "Greedy Choice", "DP + Binary Search", "Monotonic Stack")',
+    '6. **confidence**: high for clear optimal solution, medium for alternatives, low for ambiguous',
+    '',
+    'Return one object per input problem, reusing the exact `id` you were given.',
     '',
     'Problems to classify (JSON):',
     JSON.stringify(batch.map(toBatchPayload)),
@@ -110,14 +129,14 @@ function chunk(list, size) {
 }
 
 /**
- * Classify problems in batches of ~25.
+ * Enhanced classification with optimal-paradigm detection.
  *
  * @param {Array} problems problems to classify
  * @param {Object} opts
  * @param {number} [opts.batchSize]
  * @param {(done:number, total:number)=>void} [opts.onProgress]
- * @param {(assignments: Array<{id,primaryCategory,subPattern}>)=>Promise<void>|void} [opts.onBatch]
- * @returns {Promise<Array<{id,primaryCategory,subPattern}>>}
+ * @param {(assignments: Array<{id,primaryCategory,subPattern,optimalParadigm,confidence}>)=>Promise<void>|void} [opts.onBatch]
+ * @returns {Promise<Array<{id,primaryCategory,subPattern,optimalParadigm,confidence}>>}
  */
 export async function classifyProblemsWithAI(
   problems = [],
@@ -153,6 +172,8 @@ export async function classifyProblemsWithAI(
         id,
         primaryCategory: category.title,
         subPattern: String(row?.subPattern || '').trim().slice(0, 60),
+        optimalParadigm: String(row?.optimalParadigm || row?.subPattern || category.title).trim(),
+        confidence: row?.confidence || 'medium',
         categorizedBy: 'ai',
       });
     }

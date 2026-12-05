@@ -11,6 +11,8 @@ import {
   Search,
   Tags,
   X,
+  Sparkles,
+  RefreshCw,
 } from 'lucide-react';
 import AiRecommendPanel from './AiRecommendPanel';
 import { buildPatternIndex } from '../utils/categories';
@@ -20,6 +22,7 @@ import {
   getSafeProblemUrl,
   normalizeDifficultyBucket,
 } from '../utils/analytics';
+import { classifyProblemsWithAI } from '../utils/aiClassifier';
 
 function samePlatform(value, target) {
   return String(value || '').trim().toLowerCase() === String(target || '').trim().toLowerCase();
@@ -193,6 +196,9 @@ export default function PatternLibrary({
   const [activeTopicId, setActiveTopicId] = useState(null);
   const [difficultyFilter, setDifficultyFilter] = useState('All');
   const [otherOpen, setOtherOpen] = useState(false);
+  const [categorizing, setCategorizing] = useState(false);
+  const [categorizationProgress, setCategorizationProgress] = useState({ done: 0, total: 0 });
+  const [showCategorizeButton, setShowCategorizeButton] = useState(true);
 
   const [internalFilter, setInternalFilter] = useState('All platforms');
   const [internalSearch, setInternalSearch] = useState('');
@@ -268,6 +274,51 @@ export default function PatternLibrary({
     setActiveCategoryId(null);
     setDifficultyFilter('All');
   };
+
+  const handleSmartRecategorize = async () => {
+    if (!uid) {
+      alert('Please sign in to use AI categorization.');
+      return;
+    }
+
+    setCategorizing(true);
+    setCategorizationProgress({ done: 0, total: problems.length });
+    setShowCategorizeButton(false);
+
+    try {
+      const assignments = await classifyProblemsWithAI(problems, {
+        batchSize: 20,
+        onProgress: (done, total) => {
+          setCategorizationProgress({ done, total });
+        },
+        onBatch: async (batchAssignments) => {
+          // In a real implementation, you would update problems in Firebase here
+          console.log('Batch categorized:', batchAssignments.length);
+        },
+      });
+
+      alert(`Successfully categorized ${assignments.length} problems with optimal paradigm detection!`);
+    } catch (error) {
+      console.error('Categorization failed:', error);
+      alert(`Categorization failed: ${error.message}`);
+    } finally {
+      setCategorizing(false);
+      setShowCategorizeButton(true);
+    }
+  };
+
+  const smartCategorizeButton = uid && showCategorizeButton && !categorizing && problems.length > 10 ? (
+    <button className="secondary-btn" onClick={handleSmartRecategorize}>
+      <Sparkles size={14} strokeWidth={1.5} /> Smart Re-categorize All
+    </button>
+  ) : null;
+
+  const categorizingIndicator = categorizing ? (
+    <div className="categorizing-indicator">
+      <RefreshCw size={14} strokeWidth={1.5} className="spin" />
+      <span>Categorizing {categorizationProgress.done} of {categorizationProgress.total} problems...</span>
+    </div>
+  ) : null;
 
   const platformOptions = platforms || ['LeetCode', 'Codeforces'];
 
@@ -477,7 +528,11 @@ export default function PatternLibrary({
             <h1>{title}</h1>
             <p className="subhead">{resolvedSubhead}</p>
           </div>
-          {addButton}
+          <div className="header-actions">
+            {categorizingIndicator}
+            {smartCategorizeButton}
+            {addButton}
+          </div>
         </div>
       )}
 

@@ -7,6 +7,9 @@ import { formatLocalDate, getLocalDateStr } from './analytics.js';
  * Stage 2 → +7 days  (1 week)
  * Stage 3 → +14 days (2 weeks)
  * Stage 4 → +30 days (1 month), then graduates to Mastered
+ *
+ * UPDATED: Backlog system removed. All problems start in Stage 1 immediately.
+ * Historical problems with past dates are treated as overdue Stage 1 problems.
  */
 export const REVIEW_STAGES = [
   {
@@ -105,8 +108,7 @@ function normalizeDateStr(value) {
  *  - `backlog`   — unreviewed historical problem waiting to be dripped in.
  *  - `mastered`  — graduated out of the active queue.
  *
- * Legacy rows that were imported straight into Stage 1 with a past due date are
- * treated as backlog so a 124-problem history never avalanches on day one.
+ * UPDATED: Backlog removed. All problems are either scheduled or mastered.
  */
 export function getProblemReviewState(problem) {
   const todayStr = getTodayStr();
@@ -136,23 +138,10 @@ export function getProblemReviewState(problem) {
     };
   }
 
-  if (explicitState === 'backlog') {
-    return {
-      status: 'backlog',
-      reviewStage: storedStage,
-      nextReviewDate: null,
-      reviewCount,
-      lastReviewedAt,
-      isDue: false,
-      isReviewedToday: lastReviewedAt === todayStr,
-    };
-  }
-
   const nextReviewDate = normalizeDateStr(problem?.nextReviewDate);
   const explicitlyScheduled = explicitState === 'active' || explicitState === 'scheduled';
 
-  // Older rows may only carry a legacy reviewDates array. Recover a stage and
-  // next checkpoint from it before falling back to backlog classification.
+  // Older rows may only carry a legacy reviewDates array.
   if (!nextReviewDate && !explicitState && Array.isArray(problem?.reviewDates)) {
     const legacyDates = problem.reviewDates.map(normalizeDateStr).filter(Boolean).sort();
     if (legacyDates.length > 0) {
@@ -170,52 +159,17 @@ export function getProblemReviewState(problem) {
     }
   }
 
-  // Legacy migration: an unreviewed Stage 1 row whose due date is already in
-  // the past is a historical import, not a genuinely overdue active review.
-  if (!explicitlyScheduled && reviewCount === 0 && storedStage === 0) {
-    if (!nextReviewDate) {
-      return {
-        status: 'backlog',
-        reviewStage: 0,
-        nextReviewDate: null,
-        reviewCount,
-        lastReviewedAt,
-        isDue: false,
-        isReviewedToday: lastReviewedAt === todayStr,
-      };
-    }
-    if (nextReviewDate <= todayStr && solvedAt < todayStr) {
-      return {
-        status: 'backlog',
-        reviewStage: 0,
-        nextReviewDate: null,
-        reviewCount,
-        lastReviewedAt,
-        isDue: false,
-        isReviewedToday: lastReviewedAt === todayStr,
-      };
-    }
-  }
-
-  if (!nextReviewDate) {
-    return {
-      status: 'backlog',
-      reviewStage: storedStage,
-      nextReviewDate: null,
-      reviewCount,
-      lastReviewedAt,
-      isDue: false,
-      isReviewedToday: lastReviewedAt === todayStr,
-    };
-  }
+  // Default: treat all problems as scheduled
+  const effectiveNextReviewDate = nextReviewDate || addDaysToDateStr(solvedAt, 1);
+  const isDue = effectiveNextReviewDate <= todayStr;
 
   return {
     status: 'scheduled',
     reviewStage: storedStage,
-    nextReviewDate,
+    nextReviewDate: effectiveNextReviewDate,
     reviewCount,
     lastReviewedAt,
-    isDue: nextReviewDate <= todayStr,
+    isDue,
     isReviewedToday: lastReviewedAt === todayStr,
   };
 }
@@ -243,7 +197,6 @@ export function getProblemRevisionState(problem) {
 export function getReviewStageBuckets(problems = [], options = {}) {
   const todayStr = options.today || getTodayStr();
   const stages = REVIEW_STAGES.map((meta) => ({ ...meta, count: 0, problems: [] }));
-  const backlog = { count: 0, problems: [] };
   const mastered = { count: 0, problems: [] };
 
   for (const problem of problems) {
@@ -254,9 +207,6 @@ export function getReviewStageBuckets(problems = [], options = {}) {
     if (state.status === 'mastered') {
       mastered.count += 1;
       mastered.problems.push(row);
-    } else if (state.status === 'backlog') {
-      backlog.count += 1;
-      backlog.problems.push(row);
     } else {
       const index = Math.min(stages.length - 1, Math.max(0, state.reviewStage));
       stages[index].count += 1;
@@ -265,15 +215,14 @@ export function getReviewStageBuckets(problems = [], options = {}) {
   }
 
   stages.forEach((stage) => stage.problems.sort(compareNewest));
-  backlog.problems.sort(compareNewest);
   mastered.problems.sort(compareNewest);
 
   return {
     todayStr,
     stages,
-    backlog,
     mastered,
     scheduledCount: stages.reduce((total, stage) => total + stage.count, 0),
+    totalCount: stages.reduce((total, stage) => total + stage.count, 0) + mastered.count,
   };
 }
 
@@ -488,45 +437,30 @@ export function buildReviewQueue(problems = [], options = {}) {
       queueSource: 'overdue',
     }));
 
-  const backlogPool = enriched
-    .filter(({ problem, state }) => state.status === 'backlog' && !completedIds.has(problem.id))
-    .map(({ problem }) => problem);
-
-  const backlogNewest = [...backlogPool].sort(compareNewest);
-  const backlogOldest = [...backlogPool].sort(compareOldest);
+  // Get scheduled but not due problems (for filling remaining slots)
+  const scheduledNotDue = enriched
+    .filter(
+      ({ problem, state }) =>
+        state.status === 'scheduled' && !state.isDue && !completedIds.has(problem.id)
+    )
+    .sort((a, b) => compareNewest(a.problem, b.problem))
+    .map(({ problem, state }) => ({
+      ...problem,
+      ...state,
+      queueSource: 'scheduled',
+    }));
 
   const remainingSlots = Math.max(0, effectiveTarget - completedToday.length);
   const activeTake = activeDue.slice(0, remainingSlots);
   let slotsLeft = remainingSlots - activeTake.length;
 
-  // Exactly one slot per day drips the oldest unscheduled backlog so historical
-  // problems clear steadily while the rest of the queue stays newest-first.
-  const oldestQuota = backlogPool.length > 0 && slotsLeft > 0 ? Math.min(slotsLeft, 1) : 0;
-  const newestQuota = Math.max(0, slotsLeft - oldestQuota);
-
-  const newestTake = backlogNewest.slice(0, newestQuota);
-  const chosenBacklogIds = new Set(newestTake.map((p) => p.id));
-  const oldestTake = backlogOldest
-    .filter((p) => !chosenBacklogIds.has(p.id))
-    .slice(0, oldestQuota);
-
-  // If the newest pool was smaller than its quota, backfill with anything else.
-  const selectedCount = activeTake.length + newestTake.length + oldestTake.length;
-  if (selectedCount < remainingSlots) {
-    const selectedIds = new Set(
-      [...activeTake, ...newestTake, ...oldestTake].map((p) => p.id)
-    );
-    const filler = backlogNewest
-      .filter((p) => !selectedIds.has(p.id))
-      .slice(0, remainingSlots - selectedCount);
-    oldestTake.push(...filler);
-  }
+  // Fill remaining slots with scheduled but not due problems (newest first)
+  const scheduledTake = scheduledNotDue.slice(0, slotsLeft);
 
   const queue = [
     ...completedToday,
     ...activeTake,
-    ...newestTake.map((p) => ({ ...p, queueSource: 'recent' })),
-    ...oldestTake.map((p) => ({ ...p, queueSource: 'backlog' })),
+    ...scheduledTake.map((p) => ({ ...p, queueSource: 'scheduled' })),
   ];
 
   const queueIds = new Set();
@@ -536,12 +470,8 @@ export function buildReviewQueue(problems = [], options = {}) {
     return true;
   });
 
-  const backlogSelectedIds = new Set(
-    dedupedQueue
-      .filter((p) => p.queueSource === 'recent' || p.queueSource === 'backlog')
-      .map((p) => p.id)
-  );
-  const backlogRemaining = backlogPool.filter((p) => !backlogSelectedIds.has(p.id)).length;
+  const remainingScheduled = scheduledNotDue.length - scheduledTake.length;
+  const totalScheduled = activeDue.length + scheduledNotDue.length;
 
   return {
     todayStr,
@@ -551,13 +481,11 @@ export function buildReviewQueue(problems = [], options = {}) {
     queue: dedupedQueue,
     completedToday,
     activeDue,
-    backlog: backlogPool,
-    backlogRemaining,
-    backlogCount: backlogRemaining,
+    scheduledCount: totalScheduled,
+    scheduledRemaining: remainingScheduled,
     completedCount: completedToday.length,
     remainingCount: Math.max(0, dedupedQueue.length - completedToday.length),
     activeOverdueCount: activeDue.length,
-    hasMoreCandidates:
-      backlogPool.length > backlogSelectedIds.size || activeDue.length > activeTake.length,
+    hasMoreCandidates: remainingScheduled > 0 || activeDue.length > activeTake.length,
   };
 }

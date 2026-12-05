@@ -59,7 +59,7 @@ export function RevisionQueueView({
     target,
     completedCount,
     remainingCount,
-    backlogRemaining,
+    scheduledRemaining,
     activeOverdueCount,
     hasMoreCandidates,
     dailyCap: activeCap,
@@ -78,7 +78,7 @@ export function RevisionQueueView({
         label: "Today's Queue",
         count: queue.length,
         title: "Today's queue",
-        subtitle: `Capped at ${activeCap} problem${activeCap === 1 ? '' : 's'} per day so the backlog can never avalanche.`,
+        subtitle: `Capped at ${activeCap} problem${activeCap === 1 ? '' : 's'} per day.`,
       },
       ...buckets.stages.map((stage, index) => ({
         id: `stage-${index}`,
@@ -87,13 +87,6 @@ export function RevisionQueueView({
         title: stage.title,
         subtitle: stage.subtitle,
       })),
-      {
-        id: 'backlog',
-        label: 'Backlog',
-        count: buckets.backlog.count,
-        title: 'Backlog',
-        subtitle: 'Unscheduled historical solves — one drips in each day.',
-      },
       {
         id: 'mastered',
         label: 'Mastered',
@@ -107,9 +100,7 @@ export function RevisionQueueView({
 
   const activeTab = bucketTabs.find((tab) => tab.id === activeBucket) || bucketTabs[0];
   const activeBucketRows =
-    activeBucket === 'backlog'
-      ? buckets.backlog.problems
-      : activeBucket === 'mastered'
+    activeBucket === 'mastered'
       ? buckets.mastered.problems
       : activeBucket.startsWith('stage-')
       ? buckets.stages[Number(activeBucket.split('-')[1])]?.problems || []
@@ -127,7 +118,7 @@ export function RevisionQueueView({
           <h1>Today's review queue</h1>
           <p className="subhead">
             {activeCap} LeetCode problems per day, filled in strict solve order: due reviews first, then your most
-            recent solves, plus one backlog drip. Cadence runs 24 hours → 1 week → 2 weeks → 1 month → Mastered.
+            recent solves. Cadence runs 24 hours → 1 week → 2 weeks → 1 month → Mastered.
             Codeforces problems never enter this queue.
           </p>
         </div>
@@ -147,7 +138,7 @@ export function RevisionQueueView({
           </div>
           <div className="review-progress-stats">
             <span>
-              <Layers size={12} strokeWidth={1.5} /> {backlogRemaining} in backlog
+              <Layers size={12} strokeWidth={1.5} /> {scheduledRemaining} scheduled
             </span>
             <span>
               <Clock size={12} strokeWidth={1.5} /> {activeOverdueCount} overdue
@@ -180,7 +171,7 @@ export function RevisionQueueView({
         <div className="review-complete-banner">
           <CheckCircle2 size={15} strokeWidth={1.5} />
           <span>
-            Today's {target}-problem queue is complete. {backlogRemaining} older problems remain in the backlog.
+            Today's {target}-problem queue is complete. {scheduledRemaining} scheduled problems remain.
           </span>
         </div>
       )}
@@ -243,8 +234,7 @@ export function RevisionQueueView({
           </div>
           <h2>All caught up for today</h2>
           <p>
-            Nothing is scheduled right now. New solves enter Stage 1 automatically, and older synced problems wait in
-            the backlog for their turn.
+            Nothing is scheduled right now. New solves enter Stage 1 automatically.
           </p>
           <button className="primary-btn" onClick={onAddProblem}>
             Log a new problem <ArrowUpRight size={14} strokeWidth={1.5} />
@@ -264,10 +254,10 @@ export function RevisionQueueView({
             const reason =
               p.queueSource === 'overdue'
                 ? { label: `Stage ${stageIndex + 1} · ${stageMeta.tabLabel}`, cls: 'overdue' }
-                : p.queueSource === 'recent'
-                ? { label: 'Latest Solve', cls: 'recent' }
-                : p.queueSource === 'backlog'
-                ? { label: 'Backlog Drip', cls: 'backlog' }
+                : p.queueSource === 'scheduled'
+                ? { label: 'Scheduled', cls: 'scheduled' }
+                : p.queueSource === 'completed'
+                ? { label: 'Reviewed Today', cls: 'completed' }
                 : null;
 
             return (
@@ -295,7 +285,6 @@ export function RevisionQueueView({
                         )}
                         {!completed && reason && (
                           <span className={`review-source-chip ${reason.cls}`}>
-                            {reason.cls === 'backlog' && <History size={10} strokeWidth={1.5} />}
                             {reason.label}
                           </span>
                         )}
@@ -361,9 +350,9 @@ export function RevisionQueueView({
           {canPullMore && (
             <div className="review-pull-row">
               <button className="secondary-btn" onClick={onPullMore}>
-                <Plus size={13} strokeWidth={1.5} /> Pull 3 more from backlog
+                <Plus size={13} strokeWidth={1.5} /> Pull 3 more from scheduled
               </button>
-              <span>{backlogRemaining} older problems still waiting</span>
+              <span>{scheduledRemaining} scheduled problems still waiting</span>
             </div>
           )}
         </div>
@@ -395,16 +384,21 @@ export function ActivityAndRevisionCalendar({
   const { solvedByDate, revisionsByDate } = useMemo(() => {
     const sMap = {};
     const rMap = {};
+    const todayStr = getTodayStr();
+    
     uniqueProblems.forEach((p) => {
       if (p.solvedAt) {
         (sMap[p.solvedAt] ??= []).push(p);
       }
       const state = getProblemRevisionState(p);
       if (state.nextReviewDate) {
-        (rMap[state.nextReviewDate] ??= []).push({
+        // Project overdue reviews onto today's date
+        const displayDate = state.nextReviewDate < todayStr ? todayStr : state.nextReviewDate;
+        (rMap[displayDate] ??= []).push({
           ...p,
           ...state,
           stageMeta: REVIEW_STAGES[state.reviewStage],
+          isProjected: state.nextReviewDate < todayStr, // Flag for visual distinction
         });
       }
     });
@@ -481,6 +475,9 @@ export function ActivityAndRevisionCalendar({
             <span>
               <i className="legend-dot rev" /> Scheduled revision
             </span>
+            <span>
+              <i className="legend-dot projected-overdue" /> Overdue (projected to today)
+            </span>
           </div>
 
           <div className="calendar-grid">
@@ -534,14 +531,14 @@ export function ActivityAndRevisionCalendar({
                   {revItems.slice(0, 2).map((p) => (
                     <button
                       key={`r-${p.id}`}
-                      className="calendar-problem revision-pill"
-                      title={`Revise (${p.stageMeta?.badge}): ${p.title}`}
+                      className={`calendar-problem revision-pill ${p.isProjected ? 'projected-overdue' : ''}`}
+                      title={`${p.isProjected ? 'Overdue ' : ''}Revise (${p.stageMeta?.badge}): ${p.title}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         onStartRevisionPractice(p);
                       }}
                     >
-                      ↻ {p.title}
+                      {p.isProjected ? '⚠️ ' : '↻ '}{p.title}
                     </button>
                   ))}
 

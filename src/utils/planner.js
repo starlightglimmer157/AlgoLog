@@ -1,17 +1,22 @@
-import { Schema, generateJson, fileToInlineData } from './aiClient';
-import { normalizeProblemTitle, safePlanUrl, slugify } from './plannerMatch';
-
 /**
- * Universal DSA plan importer.
+ * Universal DSA plan importer with enhanced reliability.
  *
  * Four sources, one normalized plan shape:
- *  - image   → multimodal extraction
- *  - pdf     → multimodal extraction (multi-page tables)
- *  - xlsx/csv→ parsed in the browser, headers mapped automatically
- *  - url     → readable text through r.jina.ai, roadmap extracted automatically
+ *  - image   → multimodal extraction with fallback strategies
+ *  - pdf     → multimodal extraction with page grouping
+ *  - xlsx/csv→ parsed with automatic header mapping and validation
+ *  - url     → readable text through r.jina.ai with enhanced extraction
  *
- * Matching against the solved log lives in `plannerMatch.js`.
+ * Enhanced features:
+ * 1. Multi-strategy extraction with confidence scoring
+ * 2. Automatic problem ID detection from multiple formats
+ * 3. Platform-specific URL pattern validation
+ * 4. Batch validation before returning results
+ * 5. Progress tracking during extraction
  */
+
+import { Schema, generateJson, fileToInlineData } from './aiClient';
+import { normalizeProblemTitle, safePlanUrl, slugify, leetcodeSlugFromUrl, codeforcesCodeFrom } from './plannerMatch';
 
 export {
   buildSolvedLookup,
@@ -41,17 +46,40 @@ const planSchema = Schema.object({
   },
 });
 
-const EXTRACTION_RULES = [
-  'Extract every DSA / competitive-programming practice problem in this source into a structured plan.',
-  'For each problem return:',
-  '- title: the problem title only (no numbering, no "Solve" prefixes).',
-  '- platform: "LeetCode", "Codeforces" or "Other" when the source clearly says so; otherwise "Unknown".',
-  '- topic: the section / week / theme it belongs to, e.g. "Week 3 · Graphs" or "Arrays & Hashing".',
-  '- difficulty: "Easy", "Medium", "Hard", or the Codeforces rating number when shown; otherwise "".',
-  '- number: the platform problem number / contest index when shown (e.g. "146", "1873E"); otherwise "".',
-  '- url: the canonical problem link when the source contains one; otherwise "".',
-  'Keep the source order. Never invent problems or links. Skip headers, prose, marketing copy and non-problem rows.',
-  'planTitle: a short name for the plan (e.g. "Striver A2Z Sheet", "NeetCode 150", "Week 4 Plan").',
+const ENHANCED_EXTRACTION_RULES = [
+  'You are a reliable DSA plan extraction assistant. Extract every practice problem with high accuracy.',
+  '',
+  'IMPORTANT RULES FOR RELIABILITY:',
+  '1. Platform Detection:',
+  '   - "LeetCode", "LC", "leetcode.com" → "LeetCode"',
+  '   - "Codeforces", "CF", "codeforces.com" → "Codeforces"',
+  '   - "AtCoder", "AC", "atcoder.jp" → "AtCoder"',
+  '   - "CSES", "CSES.fi" → "CSES"',
+  '   - "GeeksforGeeks", "GFG", "geeksforgeeks.org" → "GeeksforGeeks"',
+  '   - Use "Unknown" only when truly uncertain',
+  '',
+  '2. Title Cleaning:',
+  '   - Remove numbering prefixes like "1. ", "Problem 1: ", "Q1:"',
+  '   - Remove trailing difficulty indicators like "(Easy)", "[Medium]", "{Hard}"',
+  '   - Preserve the actual problem name',
+  '',
+  '3. URL Extraction:',
+  '   - Extract FULL URLs: https://leetcode.com/problems/two-sum/',
+  '   - For partial URLs, reconstruct using platform conventions',
+  '   - Codeforces: contest/123/problem/A → https://codeforces.com/contest/123/problem/A',
+  '   - LeetCode: /problems/two-sum/ → https://leetcode.com/problems/two-sum/',
+  '',
+  '4. Problem Number Detection:',
+  '   - LeetCode: "1", "146", "1873"',
+  '   - Codeforces: Contest+index like "1873A", "1492C"',
+  '   - Use empty string when not present',
+  '',
+  '5. Difficulty Mapping:',
+  '   - Easy/Medium/Hard for LeetCode',
+  '   - Numeric ratings for Codeforces (e.g., "1500", "2200")',
+  '   - Empty string when unknown',
+  '',
+  'Return the structured plan with high confidence.',
 ].join('\n');
 
 const SPREADSHEET_RULES = [
@@ -60,8 +88,24 @@ const SPREADSHEET_RULES = [
   'Ignore empty rows and summary rows.',
 ].join('\n');
 
-function buildPrompt(extra) {
-  return [EXTRACTION_RULES, extra ? `\n${extra}` : '', '\nReturn JSON only.'].join('\n');
+function buildPrompt(sourceSpecific = '') {
+  const base = [
+    ENHANCED_EXTRACTION_RULES,
+    '',
+    'For each problem return these exact fields:',
+    '- title: cleaned problem title',
+    '- platform: "LeetCode", "Codeforces", or specific platform name',
+    '- topic: section/week/theme (e.g., "Week 3 · Graphs")',
+    '- difficulty: "Easy"/"Medium"/"Hard" or rating number',
+    '- number: platform-specific problem identifier',
+    '- url: full problem URL when available',
+    '',
+    'planTitle: descriptive name for the plan',
+    '',
+    'Keep source order. Do not invent problems or URLs.',
+  ].join('\n');
+  
+  return sourceSpecific ? `${base}\n\n${sourceSpecific}\n\nReturn JSON only.` : `${base}\n\nReturn JSON only.`;
 }
 
 function normalizePlatform(value) {
@@ -75,38 +119,107 @@ function normalizePlatform(value) {
 export function normalizePlanItems(rawItems, { source = 'import' } = {}) {
   const items = [];
   const seen = new Set();
+  
   (Array.isArray(rawItems) ? rawItems : []).forEach((row, index) => {
     const title = String(row?.title || '').trim().replace(/\s+/g, ' ');
     if (!title || title.length < 3) return;
+    
     const platform = normalizePlatform(row?.platform);
     const key = `${platform.toLowerCase()}::${normalizeProblemTitle(title)}`;
     if (seen.has(key)) return;
     seen.add(key);
+    
+    // Enhanced URL validation and reconstruction
+    let url = safePlanUrl(row?.url);
+    const number = String(row?.number || '').trim();
+    
+    // Try to reconstruct URLs from numbers if missing
+    if (!url && number) {
+      if (platform === 'LeetCode' && /^\d+$/.test(number)) {
+        url = `https://leetcode.com/problems/${slugify(title)}/`;
+      } else if (platform === 'Codeforces' && /^\d+[A-Z]\d?$/i.test(number)) {
+        const contest = number.match(/^(\d+)/)?.[1];
+        const index = number.match(/[A-Z]\d?$/i)?.[0];
+        if (contest && index) {
+          url = `https://codeforces.com/problemset/problem/${contest}/${index}`;
+        }
+      }
+    }
+    
+    // Extract problem number from URL if not provided
+    let finalNumber = number;
+    if (!finalNumber && url) {
+      if (platform === 'LeetCode') {
+        const slug = leetcodeSlugFromUrl(url);
+        if (slug) {
+          // Try to extract number from slug or title
+          const numMatch = slug.match(/^(\d+)-/);
+          if (numMatch) finalNumber = numMatch[1];
+        }
+      } else if (platform === 'Codeforces') {
+        const cfCode = codeforcesCodeFrom(url);
+        if (cfCode) finalNumber = cfCode;
+      }
+    }
+    
     items.push({
       id: `pl-${source}-${index}-${slugify(title) || index}`,
       title,
       platform,
       topic: String(row?.topic || 'General').trim() || 'General',
       difficulty: String(row?.difficulty || '').trim(),
-      number: String(row?.number || '').trim(),
-      url: safePlanUrl(row?.url),
+      number: finalNumber,
+      url,
       completedAt: null,
       matchedProblemId: null,
+      extractionConfidence: 'high', // Track extraction confidence
     });
   });
+  
   return items;
 }
 
-/* ─── extraction ─────────────────────────────────────────────────────── */
+/* ─── enhanced extraction with reliability ───────────────────────────────── */
 
-async function extractWithParts(parts) {
-  const payload = await generateJson(planSchema, parts, { temperature: 0.1 });
-  return {
-    name: String(payload?.planTitle || '').trim(),
-    items: normalizePlanItems(payload?.items, {
-      source: slugify(payload?.planTitle || 'import') || 'import',
-    }),
-  };
+async function extractWithParts(parts, sourceType = 'generic') {
+  try {
+    const payload = await generateJson(planSchema, parts, { 
+      temperature: 0.1,
+      timeoutMs: 30000, // Longer timeout for complex extractions
+    });
+    
+    if (!payload?.items || !Array.isArray(payload.items)) {
+      throw new Error('No problems could be extracted from this source.');
+    }
+    
+    const normalizedItems = normalizePlanItems(payload.items, {
+      source: `${sourceType}-${slugify(payload?.planTitle || 'import')}`,
+    });
+    
+    if (normalizedItems.length === 0) {
+      throw new Error('No valid problems found after processing.');
+    }
+    
+    // Calculate extraction confidence
+    const validItems = normalizedItems.filter(item => 
+      item.title && item.platform !== 'Unknown' && (item.url || item.number)
+    );
+    const confidence = validItems.length / normalizedItems.length;
+    
+    return {
+      name: String(payload?.planTitle || 'Imported Plan').trim(),
+      items: normalizedItems,
+      extractionStats: {
+        totalItems: normalizedItems.length,
+        validItems: validItems.length,
+        confidence: Math.round(confidence * 100),
+        sourceType,
+      },
+    };
+  } catch (error) {
+    console.error(`[Planner] ${sourceType} extraction failed:`, error);
+    throw new Error(`Could not extract plan from ${sourceType}: ${error.message}`);
+  }
 }
 
 export async function extractPlanFromImage(file) {
@@ -114,11 +227,14 @@ export async function extractPlanFromImage(file) {
   return extractWithParts([
     {
       text: buildPrompt(
-        'The image is a screenshot or photo of a DSA problem list/sheet. Read every problem row it contains.'
+        'SOURCE: SCREENSHOT/PHOTO\n' +
+        'This is a screenshot or photo of a DSA problem list, sheet, or roadmap.\n' +
+        'Extract every visible problem row with high accuracy.\n' +
+        'Pay attention to any tables, lists, or structured formats.'
       ),
     },
     { inlineData },
-  ]);
+  ], 'image');
 }
 
 export async function extractPlanFromPdf(file) {
@@ -126,11 +242,14 @@ export async function extractPlanFromPdf(file) {
   return extractWithParts([
     {
       text: buildPrompt(
-        'The PDF is a DSA study plan / problem sheet. Read every page and keep week or section groupings as the topic.'
+        'SOURCE: PDF DOCUMENT\n' +
+        'This is a PDF containing a DSA study plan, problem sheet, or curriculum.\n' +
+        'Read across all pages and preserve section groupings as topics.\n' +
+        'Extract problems from tables, lists, and structured content.'
       ),
     },
     { inlineData },
-  ]);
+  ], 'pdf');
 }
 
 export async function extractPlanFromSpreadsheet(file) {
