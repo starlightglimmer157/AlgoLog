@@ -1,5 +1,5 @@
 import { motion } from 'framer-motion';
-import { ArrowRight, Command, Sparkles } from 'lucide-react';
+import { ArrowRight, Command } from 'lucide-react';
 
 /**
  * AlgoLog landing hero: headline-as-hero layout with a floating top bar.
@@ -81,16 +81,9 @@ export default function Hero38({ onLogin, onSignUp }) {
           animate="show"
           className="flex max-w-[880px] flex-col items-center pt-16 sm:pt-20 lg:pt-24"
         >
-          <motion.div variants={itemVariants} className="will-change-transform">
-            <div className="algolog-pill">
-              <Sparkles size={12} strokeWidth={1.7} className="text-[#D29922]" />
-              <span>Spaced Repetition &amp; Multi-Platform Analytics</span>
-            </div>
-          </motion.div>
-
           <motion.h1
             variants={titleVariants}
-            className="hero-display mt-5 text-balance will-change-transform"
+            className="hero-display text-balance will-change-transform"
           >
             AlgoLog
           </motion.h1>
@@ -100,8 +93,7 @@ export default function Hero38({ onLogin, onSignUp }) {
             className="mt-4 max-w-[660px] text-pretty text-[15px] leading-[1.65] text-[#C9D1D9] will-change-transform sm:text-[17px]"
             style={{ textShadow: '0 1px 22px rgba(13,17,23,0.75), 0 1px 3px rgba(13,17,23,0.8)' }}
           >
-            Track every solve across LeetCode, Codeforces, CodeChef, AtCoder, and CSES—with
-            automated spaced repetition and rating analytics.
+            Your complete DSA &amp; competitive programming tracker — master every pattern with daily spaced repetition.
           </motion.p>
 
           <motion.div
@@ -122,7 +114,7 @@ export default function Hero38({ onLogin, onSignUp }) {
             className="mt-8 font-mono text-[10px] uppercase tracking-[0.16em] text-[#8B949E] will-change-transform"
             style={{ textShadow: '0 1px 16px rgba(13,17,23,0.8)' }}
           >
-            One workspace · Five platforms · Zero lost history
+            ONE WORKSPACE · LEETCODE &amp; CODEFORCES · ZERO LOST HISTORY
           </motion.p>
         </motion.div>
       </main>

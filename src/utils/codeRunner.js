@@ -1402,15 +1402,50 @@ export function prepareExecution({ platform, lang, userCode, metaData, testInput
   };
 }
 
-/** Compare two outputs, tolerating whitespace and floating-point formatting. */
+/**
+ * Normalise runner output before comparison:
+ *  - CRLF -> LF, trim trailing spaces on every line and surrounding blank lines,
+ *  - strip a single pair of wrapping quotes plus escaped quote/newline sequences,
+ *  - ignore quote characters entirely for the compact comparison.
+ */
+function normalizeOutputForCompare(value) {
+  const raw = String(value ?? '').replace(/\r\n?/g, '\n');
+  const trimmed = raw
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/g, ''))
+    .join('\n')
+    .replace(/^\n+|\n+$/g, '')
+    .trim();
+
+  let unquoted = trimmed;
+  if (
+    (unquoted.startsWith('"') && unquoted.endsWith('"') && unquoted.length >= 2) ||
+    (unquoted.startsWith("'") && unquoted.endsWith("'") && unquoted.length >= 2)
+  ) {
+    unquoted = unquoted
+      .slice(1, -1)
+      .replace(/\\"/g, '"')
+      .replace(/\\'/g, "'")
+      .replace(/\\n/g, '\n')
+      .replace(/\\t/g, '\t')
+      .trim();
+  }
+
+  return { text: trimmed, unquoted };
+}
+
+/** Compare two outputs, tolerating whitespace, wrapping quotes and float formatting. */
 export function outputsMatch(expected, actual) {
-  const left = String(expected ?? '').trim();
-  const right = String(actual ?? '').trim();
-  if (!left) return true;
-  if (left === right) return true;
-  const compactLeft = left.replace(/\s+/g, '');
-  const compactRight = right.replace(/\s+/g, '');
+  const left = normalizeOutputForCompare(expected);
+  const right = normalizeOutputForCompare(actual);
+  if (!left.text) return true;
+  if (left.text === right.text) return true;
+  if (left.unquoted === right.unquoted) return true;
+
+  const compactLeft = left.unquoted.replace(/["']/g, '').replace(/\s+/g, '');
+  const compactRight = right.unquoted.replace(/["']/g, '').replace(/\s+/g, '');
   if (compactLeft === compactRight) return true;
+
   const leftNum = Number(compactLeft);
   const rightNum = Number(compactRight);
   if (Number.isFinite(leftNum) && Number.isFinite(rightNum)) {

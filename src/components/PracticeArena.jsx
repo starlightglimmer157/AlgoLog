@@ -49,12 +49,24 @@ const WANDBOX_COMPILERS = {
   java: { compiler: 'openjdk-jdk-22+36', options: '' },
 };
 
-/**
- * Wandbox occasionally returns a transient `status: 126` with
- * "OCI runtime error: crun: clone: Resource temporarily unavailable" even for
- * a single request. Retry those (and 5xx responses) so a flaky runner does not
- * show up as a wrong answer.
- */
+async function requestLocalRunner({ lang, code, stdin }) {
+  try {
+    const res = await fetch('/api/compile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lang, code, stdin }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data?.ok && data?.available) {
+      return { res: { ok: true, status: 200 }, data };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 async function requestWandbox(payload, attempts = 3) {
   let lastError = null;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -83,6 +95,18 @@ async function requestWandbox(payload, attempts = 3) {
     }
   }
   throw lastError || new Error('Runner unavailable');
+}
+
+function localResultNeedsRemoteFallback(data) {
+  if (!data) return true;
+  const compilerError = String(data.compiler_error || '');
+  const programError = String(data.program_error || '');
+  return (
+    data.available === false ||
+    /Time Limit Exceeded|timed out|ENOENT|not recognized|local runner/i.test(
+      `${compilerError} ${programError}`
+    )
+  );
 }
 
 function runJavaScriptInWorker(source, stdinText, timeoutMs = 4000) {
@@ -299,8 +323,6 @@ export default function PracticeArena({
     }
   }, [sampleTests.length, activeCaseIdx]);
 
-  // Key dependencies on stable problem identity fields so saving notes/code
-  // does NOT re-trigger statement fetches or overwrite user's editor code.
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
@@ -392,16 +414,24 @@ export default function PracticeArena({
           }
 
           const numericCid = Number(contestId);
-          if (!Number.isInteger(numericCid) || numericCid <= 0 || numericCid >= 100000 || !index) {
+          if (!Number.isInteger(numericCid) || numericCid <= 0 || !index) {
             return;
           }
+          const isGymProblem = numericCid >= 100000;
+          const groupId = String(problem.groupId || '').trim();
 
           let parsed = null;
-          const targetCfUrl = `https://codeforces.com/contest/${numericCid}/problem/${index}`;
+          const targetCfUrl = groupId
+            ? `https://codeforces.com/group/${groupId}/contest/${numericCid}/problem/${index}`
+            : isGymProblem
+            ? `https://codeforces.com/gym/${numericCid}/problem/${index}`
+            : `https://codeforces.com/contest/${numericCid}/problem/${index}`;
 
           const fetchStrategies = [
             fetch(
-              `/api/cf-statement?contestId=${encodeURIComponent(numericCid)}&index=${encodeURIComponent(index)}`,
+              `/api/cf-statement?contestId=${encodeURIComponent(numericCid)}&index=${encodeURIComponent(
+                index
+              )}&groupId=${encodeURIComponent(groupId)}`,
               { signal: controller.signal }
             )
               .then((r) => (r.ok ? r.json() : Promise.reject(new Error('proxy failed'))))
@@ -431,7 +461,17 @@ export default function PracticeArena({
           try {
             parsed = await Promise.any(fetchStrategies);
           } catch {
-            parsed = null;
+            // Last resort: authenticated page-context fetch. This is the only
+            // reliable path for private group / ITMO Academy statements.
+            try {
+              const resp = await sendExtensionMessage({ type: 'FETCH_CF_PAGE', url: targetCfUrl });
+              if (resp?.html) {
+                const candidate = parseCodeforcesDocument(resp.html);
+                if (candidate?.statementHtml) parsed = candidate;
+              }
+            } catch {
+              parsed = null;
+            }
           }
 
           if (!cancelled && parsed?.statementHtml) {
@@ -456,7 +496,7 @@ export default function PracticeArena({
       cancelled = true;
       controller.abort();
     };
-  }, [problem.id, problem.platform, problem.sourceId, problem.contestId, problem.index, problem.number]);
+  }, [problem.id, problem.platform, problem.sourceId, problem.contestId, problem.index, problem.number, problem.groupId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -487,19 +527,14 @@ export default function PracticeArena({
         } finally {
           if (!cancelled) setLoadingSubmitted(false);
         }
-      } else if (
-        problem.platform === 'Codeforces' &&
-        problem.latestAcId &&
-        problem.contestId &&
-        Number(problem.contestId) < 100000
-      ) {
+      } else if (problem.platform === 'Codeforces' && problem.latestAcId && problem.contestId) {
         setLoadingSubmitted(true);
         try {
           let html = null;
           const res = await fetch(
             `/api/cf-submission?contestId=${encodeURIComponent(problem.contestId)}&submissionId=${encodeURIComponent(
               problem.latestAcId
-            )}`,
+            )}&groupId=${encodeURIComponent(problem.groupId || '')}`,
             { signal: controller.signal }
           );
           if (res.ok) {
@@ -507,7 +542,10 @@ export default function PracticeArena({
             html = data.html;
           }
           if (!html && !cancelled) {
-            const subUrl = `https://codeforces.com/contest/${problem.contestId}/submission/${problem.latestAcId}`;
+            const subPath = Number(problem.contestId) >= 100000 ? 'gym' : 'contest';
+            const subUrl = problem.groupId
+              ? `https://codeforces.com/group/${problem.groupId}/contest/${problem.contestId}/submission/${problem.latestAcId}`
+              : `https://codeforces.com/${subPath}/${problem.contestId}/submission/${problem.latestAcId}`;
             const extResp = await sendExtensionMessage({ type: 'FETCH_CF_PAGE', url: subUrl });
             html = extResp?.html || null;
           }
@@ -561,9 +599,6 @@ export default function PracticeArena({
     setVerdictBanner(null);
 
     try {
-      // Run test cases one at a time. Wandbox occasionally rejects concurrent
-      // compile jobs with "Resource temporarily unavailable", and LeetCode
-      // problems usually only have 2-4 examples.
       const results = [];
       for (let i = 0; i < sampleTests.length; i += 1) {
         const tc = sampleTests[i];
@@ -596,26 +631,44 @@ export default function PracticeArena({
         const wb = WANDBOX_COMPILERS[lang] || WANDBOX_COMPILERS.cpp;
         const wbCode =
           lang === 'java' ? prepared.source.replace(/\bpublic\s+class\s+/g, 'class ') : prepared.source;
+
         let res;
         let data;
-        try {
-          ({ res, data } = await requestWandbox({
-            compiler: wb.compiler,
-            options: wb.options,
-            code: wbCode,
-            stdin: prepared.stdin || '',
-          }));
-        } catch (err) {
-          results.push({
-            caseNum: i + 1,
-            input: tc.input,
-            expected,
-            actual: `Runner unavailable: ${err.message}`,
-            passed: false,
-            isError: true,
-          });
-          continue;
+        const localExec = await requestLocalRunner({
+          lang,
+          code: prepared.source,
+          stdin: prepared.stdin || '',
+        });
+
+        // Local first. If the local toolchain is missing or cold-compilation
+        // timed out, retry on Wandbox instead of surfacing a false failure.
+        if (localExec && !localResultNeedsRemoteFallback(localExec.data)) {
+          ({ res, data } = localExec);
+        } else {
+          try {
+            ({ res, data } = await requestWandbox({
+              compiler: wb.compiler,
+              options: wb.options,
+              code: wbCode,
+              stdin: prepared.stdin || '',
+            }));
+          } catch (err) {
+            if (localExec?.data) {
+              ({ res, data } = localExec);
+            } else {
+              results.push({
+                caseNum: i + 1,
+                input: tc.input,
+                expected,
+                actual: `Runner unavailable: ${err.message}`,
+                passed: false,
+                isError: true,
+              });
+              continue;
+            }
+          }
         }
+
         if (!res.ok || (data.status === undefined && !data.compiler_error && !data.program_output)) {
           const errMsg = data?.error || `Runner error (HTTP ${res.status})`;
           results.push({
@@ -645,11 +698,14 @@ export default function PracticeArena({
           isError: hasError,
         });
       }
+
       const allPassed = results.every((r) => r.passed);
       setRunResults(results);
 
       if (isSubmit) {
+        const practicedAt = getLocalDateStr(0);
         if (allPassed) {
+          setSubmittedCode(code);
           setVerdictBanner({
             ok: true,
             title: 'Accepted',
@@ -657,12 +713,13 @@ export default function PracticeArena({
               ? 'Revision verified. Advancing spaced-repetition stage…'
               : `Passed ${results.length}/${results.length} test cases.`,
           });
-          setSubmittedCode(code);
           await handleSaveProgress({
             submittedCode: code,
-            lastPracticedAt: getLocalDateStr(0),
+            lastPracticedAt: practicedAt,
           });
-          if (isRevisionMode && onRevisionComplete) {
+          // Submit advances spaced repetition for both revision-mode and
+          // free practice runs, so a verified solve is never left stale.
+          if (onRevisionComplete) {
             await onRevisionComplete(problem);
           }
         } else {
@@ -671,6 +728,9 @@ export default function PracticeArena({
             title: 'Wrong Answer / Execution Error',
             detail: 'Review the case output below and try again.',
           });
+          // Record the practice attempt even when the verdict is wrong; only
+          // the accepted submission is stored as `submittedCode`.
+          await handleSaveProgress({ lastPracticedAt: practicedAt });
         }
       }
     } catch (err) {
@@ -696,8 +756,6 @@ export default function PracticeArena({
     }
   };
 
-  // IDE-grade editing extensions: language-aware indentation, auto-closing
-  // brackets/quotes, bracket matching, Tab → 4 spaces, Shift+Tab → outdent.
   const editorExtensions = useMemo(() => {
     const languageExt =
       lang === 'python3'

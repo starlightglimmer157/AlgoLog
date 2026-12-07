@@ -58,16 +58,15 @@ export const REVIEW_STAGES = [
 export const MASTERED_STAGE = REVIEW_STAGES.length;
 
 /**
- * Platforms that never enter spaced repetition. Codeforces problems stay fully
- * available under Problems / Dashboard / Calendar with their Practice button,
- * they simply never consume a review slot.
+ * AlgoLog now reviews both supported platforms. Every LeetCode and Codeforces
+ * solve enters Stage 1 (24 hours) and joins the same calm daily queue.
  */
-export const REVIEW_EXCLUDED_PLATFORMS = ['codeforces'];
+export const REVIEWABLE_PLATFORMS = ['leetcode', 'codeforces'];
 
 export function isReviewableProblem(problem) {
   if (!problem) return false;
   const platform = String(problem.platform || '').trim().toLowerCase();
-  return !REVIEW_EXCLUDED_PLATFORMS.includes(platform);
+  return REVIEWABLE_PLATFORMS.includes(platform);
 }
 
 export const DAILY_CAP_DEFAULT = 5;
@@ -102,13 +101,13 @@ function normalizeDateStr(value) {
 }
 
 /**
- * Resolves a problem into one of three queue states:
+ * Resolves a problem into one of two queue states:
  *
  *  - `scheduled` — actively in stages 1–4 with a next review date.
- *  - `backlog`   — unreviewed historical problem waiting to be dripped in.
  *  - `mastered`  — graduated out of the active queue.
  *
- * UPDATED: Backlog removed. All problems are either scheduled or mastered.
+ * Missed reviews are never surfaced as a backlog or overdue bucket; they
+ * simply keep their due date and roll forward into the next queue.
  */
 export function getProblemReviewState(problem) {
   const todayStr = getTodayStr();
@@ -374,35 +373,28 @@ function compareOldest(a, b) {
   return String(a.id || '').localeCompare(String(b.id || ''));
 }
 
-function compareOverdue(a, b) {
-  const dateDiff = String(b.state.nextReviewDate || '').localeCompare(String(a.state.nextReviewDate || ''));
+function compareDueOrder(a, b) {
+  const dateDiff = String(a.state.nextReviewDate || '').localeCompare(String(b.state.nextReviewDate || ''));
   if (dateDiff) return dateDiff;
   return compareNewest(a.problem, b.problem);
 }
 
 /**
- * Builds a stable, capped queue for today.
+ * Builds a calm, capped queue for today.
  *
- * Only LeetCode (and other non-Codeforces) problems participate. Codeforces is
- * excluded entirely: it never occupies a review slot, a due count, or the
- * backlog counter, but stays practiceable from every other surface.
+ * Every LeetCode and Codeforces problem participates. Priority is simply:
+ *   1. Problems already reviewed today (kept visible as completed entries).
+ *   2. New solves from today, which enter Stage 1 (24 hours) immediately.
+ *   3. Due reviews (nextReviewDate <= today), oldest due first.
+ *   4. If slots remain, the most recent scheduled solves, so the queue is
+ *      never empty just because nothing is technically due.
  *
- * Priority, strictly in order:
- *   1. Active due reviews (nextReviewAt <= today), most recently due first.
- *   2. Remaining slots: most recently solved problems first (solvedAt desc).
- *   3. Exactly one slot/day from the oldest unscheduled backlog.
- *
- * There is no difficulty tie-breaker, so the queue always follows real solve
- * chronology instead of jumping to arbitrary Medium/Hard rows.
- *
- * Problems reviewed today stay in the queue as completed entries, so finishing
- * a card never silently refills the queue beyond the configured cap.
+ * Missed checkpoints silently roll forward: there is no overdue bucket, no
+ * backlog counter, and no red alert. The daily cap is the only limit.
  */
 export function buildReviewQueue(problems = [], options = {}) {
   const todayStr = options.today || getTodayStr();
   const dailyCap = normalizeDailyCap(options.dailyCap);
-  const extraPulled = Math.max(0, Math.floor(Number(options.extraPulled) || 0));
-  const target = dailyCap + extraPulled;
 
   const enriched = problems
     .filter(isReviewableProblem)
@@ -423,45 +415,55 @@ export function buildReviewQueue(problems = [], options = {}) {
   const completedIds = new Set(completedToday.map((p) => p.id));
   // Never show a progress fraction below 100% just because the cap was lowered
   // after some problems were already reviewed today.
-  const effectiveTarget = Math.max(target, completedToday.length);
+  const effectiveTarget = Math.max(dailyCap, completedToday.length);
+  const remainingSlots = Math.max(0, effectiveTarget - completedToday.length);
 
-  const activeDue = enriched
+  const isSolvedToday = ({ problem, state }) =>
+    state.status === 'scheduled' &&
+    !completedIds.has(problem.id) &&
+    normalizeDateStr(problem.solvedAt) === todayStr;
+
+  // Today's new solves enter Stage 1 and appear in today's queue right away.
+  const newToday = enriched
+    .filter(isSolvedToday)
+    .sort((a, b) => compareNewest(a.problem, b.problem))
+    .map(({ problem, state }) => ({ ...problem, ...state, queueSource: 'new' }));
+
+  const newTodayTake = newToday.slice(0, remainingSlots);
+  const newTodayIds = new Set(newTodayTake.map((p) => p.id));
+
+  const dueReviews = enriched
     .filter(
       ({ problem, state }) =>
-        state.status === 'scheduled' && state.isDue && !completedIds.has(problem.id)
+        state.status === 'scheduled' &&
+        state.isDue &&
+        !completedIds.has(problem.id) &&
+        !newTodayIds.has(problem.id) &&
+        !isSolvedToday({ problem, state })
     )
-    .sort(compareOverdue)
-    .map(({ problem, state }) => ({
-      ...problem,
-      ...state,
-      queueSource: 'overdue',
-    }));
+    .sort(compareDueOrder)
+    .map(({ problem, state }) => ({ ...problem, ...state, queueSource: 'due' }));
 
-  // Get scheduled but not due problems (for filling remaining slots)
+  const dueTake = dueReviews.slice(0, Math.max(0, remainingSlots - newTodayTake.length));
+
   const scheduledNotDue = enriched
     .filter(
       ({ problem, state }) =>
-        state.status === 'scheduled' && !state.isDue && !completedIds.has(problem.id)
+        state.status === 'scheduled' &&
+        !state.isDue &&
+        !completedIds.has(problem.id) &&
+        !newTodayIds.has(problem.id) &&
+        !isSolvedToday({ problem, state })
     )
     .sort((a, b) => compareNewest(a.problem, b.problem))
-    .map(({ problem, state }) => ({
-      ...problem,
-      ...state,
-      queueSource: 'scheduled',
-    }));
+    .map(({ problem, state }) => ({ ...problem, ...state, queueSource: 'scheduled' }));
 
-  const remainingSlots = Math.max(0, effectiveTarget - completedToday.length);
-  const activeTake = activeDue.slice(0, remainingSlots);
-  let slotsLeft = remainingSlots - activeTake.length;
+  const scheduledTake = scheduledNotDue.slice(
+    0,
+    Math.max(0, remainingSlots - newTodayTake.length - dueTake.length)
+  );
 
-  // Fill remaining slots with scheduled but not due problems (newest first)
-  const scheduledTake = scheduledNotDue.slice(0, slotsLeft);
-
-  const queue = [
-    ...completedToday,
-    ...activeTake,
-    ...scheduledTake.map((p) => ({ ...p, queueSource: 'scheduled' })),
-  ];
+  const queue = [...completedToday, ...newTodayTake, ...dueTake, ...scheduledTake];
 
   const queueIds = new Set();
   const dedupedQueue = queue.filter((p) => {
@@ -470,22 +472,16 @@ export function buildReviewQueue(problems = [], options = {}) {
     return true;
   });
 
-  const remainingScheduled = scheduledNotDue.length - scheduledTake.length;
-  const totalScheduled = activeDue.length + scheduledNotDue.length;
-
   return {
     todayStr,
     dailyCap,
-    extraPulled,
     target: effectiveTarget,
     queue: dedupedQueue,
     completedToday,
-    activeDue,
-    scheduledCount: totalScheduled,
-    scheduledRemaining: remainingScheduled,
+    newToday,
+    dueReviews,
+    scheduledCount: dueReviews.length + scheduledNotDue.length,
     completedCount: completedToday.length,
     remainingCount: Math.max(0, dedupedQueue.length - completedToday.length),
-    activeOverdueCount: activeDue.length,
-    hasMoreCandidates: remainingScheduled > 0 || activeDue.length > activeTake.length,
   };
 }

@@ -26,6 +26,10 @@ export const CORE_CATEGORY_DEFS = [
       'rolling hash', 'string matching', 'bucket sort', 'radix sort', 'merge sort',
       'counting sort', 'divide and conquer', 'interactive', 'expression parsing',
       'brute force', 'special', '*special', 'hacks', 'ternary search',
+      // Aliases that previously slipped through as duplicate sub-patterns.
+      'constructive', 'frequency counting', 'frequency analysis', 'frequency count',
+      'boyer moore voting', 'boyer moore majority vote algorithm',
+      'kmp algorithm', 'knuth morris pratt algorithm',
     ],
     labelKeys: ['array', 'arrays', 'hash table', 'hash map', 'hashmap', 'hash set', 'hashset', 'hashing', 'string', 'strings'],
   },
@@ -148,8 +152,8 @@ export const CORE_CATEGORY_DEFS = [
   {
     id: 'bit-manipulation',
     title: 'Bit Manipulation',
-    keys: ['bit manipulation', 'bitmask', 'bitmasks', 'bitwise', 'bitset'],
-    labelKeys: ['bit manipulation', 'bitmask', 'bitmasks', 'bitwise', 'bitset'],
+    keys: ['bit manipulation', 'bitmask', 'bitmasks', 'bitwise', 'bitwise xor', 'xor', 'bitset'],
+    labelKeys: ['bit manipulation', 'bitmask', 'bitmasks', 'bitwise', 'bitwise xor', 'xor', 'bitset'],
   },
   {
     id: 'math-geometry',
@@ -320,7 +324,17 @@ const TAG_DISPLAY = {
   bitmask: 'Bitmask',
   bitmasks: 'Bitmask',
   bitwise: 'Bitwise',
+  'bitwise xor': 'Bitwise XOR',
+  xor: 'XOR',
   bitset: 'Bitset',
+  'frequency counting': 'Frequency Counting',
+  'frequency analysis': 'Frequency Analysis',
+  'frequency count': 'Frequency Counting',
+  constructive: 'Constructive',
+  'boyer moore voting': 'Boyer-Moore Voting',
+  'boyer moore majority vote algorithm': 'Boyer-Moore Majority Vote',
+  'kmp algorithm': 'KMP Algorithm',
+  'knuth morris pratt algorithm': 'KMP Algorithm',
   math: 'Math',
   mathematics: 'Mathematics',
   geometry: 'Geometry',
@@ -685,7 +699,10 @@ export const NICHE_TOPIC_DEFS = [
   { id: 'monotonic-stack', label: 'Monotonic Stack', keys: ['monotonic stack'] },
   { id: 'sorting', label: 'Sorting', keys: ['sorting', 'sort', 'sortings'] },
   { id: 'simulation', label: 'Simulation', keys: ['simulation'] },
-  { id: 'constructive-algorithms', label: 'Constructive Algorithms', keys: ['constructive algorithms'] },
+  { id: 'constructive-algorithms', label: 'Constructive Algorithms', keys: ['constructive algorithms', 'constructive'] },
+  { id: 'bitwise-xor', label: 'Bitwise XOR', keys: ['bitwise xor', 'xor'] },
+  { id: 'frequency-counting', label: 'Frequency Counting', keys: ['frequency counting', 'frequency analysis', 'frequency count'] },
+  { id: 'boyer-moore-voting', label: 'Boyer-Moore Voting', keys: ['boyer moore voting', 'boyer moore majority vote algorithm'] },
   { id: 'two-heaps', label: 'Two Heaps', keys: ['two heaps'] },
   { id: 'matrix-traversal', label: 'Matrix Traversal', keys: ['matrix', 'matrices'] },
   { id: 'topological-sort', label: 'Topological Sort', keys: ['topological sort', 'topological sorting'] },
@@ -709,19 +726,8 @@ export const NICHE_TOPIC_DEFS = [
   { id: 'ordered-set', label: 'Ordered Set', keys: ['ordered set'] },
   { id: 'quickselect', label: 'Quickselect', keys: ['quickselect'] },
   { id: 'kadanes-algorithm', label: "Kadane's Algorithm", keys: ["kadane's algorithm", 'kadanes algorithm', 'kadane', 'maximum subarray'] },
-  { id: 'kmp-algorithm', label: 'KMP Algorithm', keys: ['kmp algorithm', 'knuth morris pratt algorithm', 'knuth-morris-pratt algorithm'] },
+  { id: 'kmp-algorithm', label: 'KMP Algorithm', keys: ['kmp', 'kmp algorithm', 'knuth morris pratt algorithm', 'knuth-morris-pratt algorithm'] },
 ];
-
-/** These examples are always surfaced so the drawer has a stable shape. */
-const REQUIRED_NICHE_IDS = new Set([
-  'slow-fast-pointers',
-  'dutch-national-flag',
-  'prefix-sum',
-  'monotonic-stack',
-  'sorting',
-  'simulation',
-  'constructive-algorithms',
-]);
 
 const NICHE_KEY_TO_ID = new Map();
 for (const def of NICHE_TOPIC_DEFS) {
@@ -813,7 +819,9 @@ export function buildPatternIndex(problems = []) {
   for (const def of NICHE_TOPIC_DEFS) {
     const entry = nicheEntries.get(def.id);
     if (!entry) continue;
-    if (REQUIRED_NICHE_IDS.has(def.id) || entry.count > 0) addNiche(entry);
+    // Only sub-patterns with at least one solved problem are surfaced; empty
+    // aliases never create a zero-count card.
+    if (entry.count > 0) addNiche(entry);
   }
   for (const entry of leftover.values()) addNiche(entry);
 

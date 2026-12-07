@@ -16,6 +16,7 @@ import {
   FileText,
   Flame,
   LayoutDashboard,
+  Lock,
   LogOut,
   Menu,
   Play,
@@ -24,6 +25,7 @@ import {
   RotateCcw,
   Search,
   Settings2,
+  ShieldCheck,
   Sparkles,
   Tags,
   Target,
@@ -36,7 +38,7 @@ import PlatformDashboard from './components/PlatformDashboard';
 import PatternLibrary from './components/PatternLibrary';
 import PracticeArena from './components/PracticeArena';
 import BreakdownDonut from './components/BreakdownDonut';
-import { MilestoneConfigModal, MilestoneSidebarCard } from './components/MilestoneTracker';
+import { MilestoneConfigModal } from './components/MilestoneTracker';
 import {
   ActivityAndRevisionCalendar,
   RevisionCelebrationModal,
@@ -49,18 +51,22 @@ import {
   getProblemReviewState,
   normalizeDailyCap,
 } from './utils/spacedRepetition';
-import { loadReviewExtras, saveReviewExtras } from './utils/reviewQueueStorage';
 import {
   assignChronologicalSolveOrder,
   compareProblemsChronological,
   computeCurrentStreak,
   deduplicateProblems,
   formatTimestampDate,
+  getCodeforcesProblemKey,
   getLocalDateStr,
   getSafeProblemUrl,
   getTimeGreeting,
 } from './utils/analytics';
 import { fetchCodeforcesUserData, normalizeCodeforcesHandle } from './utils/codeforces';
+import {
+  generateOwnershipCode,
+  verifyPlatformOwnership,
+} from './utils/handleVerification';
 import { generateProblemInsight } from './utils/aiInsight';
 import {
   classifyProblemsWithAI,
@@ -74,8 +80,7 @@ import PlannerPage, { PlannerProgressCard } from './components/PlannerPage';
 
 const EXTENSION_ID = import.meta.env.VITE_ALGOLOG_EXT_ID || 'hmmbkhmeglpefdnpkohplakjgonpdagc';
 const seedIds = new Set(['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8', 'p9', 'p10', 'p11']);
-const legacyAutoPlatforms = new Set(['CodeChef', 'AtCoder', 'CSES', 'NeetCode']);
-const PRESET_PLATFORMS = ['CodeChef', 'AtCoder', 'CSES', 'NeetCode', 'GeeksforGeeks', 'HackerRank'];
+const SUPPORTED_PLATFORMS = ['LeetCode', 'Codeforces'];
 
 const LEGACY_LOCAL_KEY = 'algolog-problems-v1';
 const LEGACY_SETTINGS_KEY = 'algolog-settings-v1';
@@ -84,10 +89,11 @@ const scopedKey = (prefix, uid) => `${prefix}:${uid || 'local'}`;
 
 const defaultSettings = {
   handles: {},
-  platforms: ['LeetCode', 'Codeforces'],
-  userAddedPlatforms: [],
+  handlesLocked: false,
+  platforms: [...SUPPORTED_PLATFORMS],
   customTopics: [],
-  milestone: null,
+  lcMilestone: null,
+  cfMilestone: null,
   onboardingComplete: false,
   dailyReviewCap: 5,
 };
@@ -132,13 +138,11 @@ function loadSettingsForScope(uid) {
       ...defaultSettings,
       ...parsed,
       handles: parsed.handles && typeof parsed.handles === 'object' ? parsed.handles : {},
-      platforms:
-        Array.isArray(parsed.platforms) && parsed.platforms.length
-          ? parsed.platforms
-          : ['LeetCode', 'Codeforces'],
-      userAddedPlatforms: Array.isArray(parsed.userAddedPlatforms) ? parsed.userAddedPlatforms : [],
+      handlesLocked: Boolean(parsed.handlesLocked),
+      platforms: [...SUPPORTED_PLATFORMS],
       customTopics: Array.isArray(parsed.customTopics) ? parsed.customTopics : [],
-      milestone: parsed.milestone || null,
+      lcMilestone: parsed.lcMilestone || null,
+      cfMilestone: parsed.cfMilestone || null,
       dailyReviewCap: normalizeDailyCap(parsed.dailyReviewCap ?? defaultSettings.dailyReviewCap),
     };
   } catch {
@@ -161,9 +165,21 @@ function loadCfDataForScope(uid) {
       handle: parsed.handle || '',
       profile: parsed.profile || null,
       contests: Array.isArray(parsed.contests) ? parsed.contests : [],
+      extensionConnected: Boolean(parsed.extensionConnected),
+      authenticatedSolvedCount: Number(parsed.authenticatedSolvedCount) || 0,
+      publicSolvedCount: Number(parsed.publicSolvedCount) || 0,
+      syncedAt: parsed.syncedAt || '',
     };
   } catch {
-    return { handle: '', profile: null, contests: [] };
+    return {
+      handle: '',
+      profile: null,
+      contests: [],
+      extensionConnected: false,
+      authenticatedSolvedCount: 0,
+      publicSolvedCount: 0,
+      syncedAt: '',
+    };
   }
 }
 
@@ -215,14 +231,25 @@ function compareChronologicalDesc(a, b) {
   return compareProblemsChronological(a, b, false);
 }
 
-/** Platform comparison that never drops a row over casing/whitespace drift. */
 function samePlatform(value, target) {
   return String(value || '').trim().toLowerCase() === String(target || '').trim().toLowerCase();
 }
 
-/** True when the Notes button should show its emerald "has content" dot. */
 function problemHasNotes(problem) {
   return Boolean(String(problem?.notes || '').trim()) || Boolean(problem?.aiInsight?.coreTrick);
+}
+
+/**
+ * Preserves every distinct Codeforces problem (by contestId + index / group /
+ * sourceId) while deduplicating LeetCode problems cleanly. Distinct problems
+ * that share a title, have no rating, or belong to a gym/private group are
+ * never collapsed.
+ */
+function getCanonicalProblems(rows = []) {
+  const supported = (rows || []).filter((p) =>
+    p && SUPPORTED_PLATFORMS.some((platform) => samePlatform(platform, p.platform))
+  );
+  return deduplicateProblems(supported).sort(compareChronologicalDesc);
 }
 
 function App() {
@@ -238,8 +265,7 @@ function App() {
   const [filter, setFilter] = useState('All platforms');
   const [sortAsc, setSortAsc] = useState(false);
   const [modal, setModal] = useState(false);
-  const [milestoneModal, setMilestoneModal] = useState(false);
-  const [addPlatModal, setAddPlatModal] = useState(false);
+  const [milestoneModal, setMilestoneModal] = useState(null);
   const [confirmDialog, setConfirmDialog] = useState(null);
   const [notesModalProblem, setNotesModalProblem] = useState(null);
   const [practiceProblem, setPracticeProblem] = useState(null);
@@ -249,7 +275,6 @@ function App() {
   const [month, setMonth] = useState(new Date());
   const [toast, setToast] = useState('');
   const [settings, setSettings] = useState(() => loadSettingsForScope(null));
-  const [reviewExtras, setReviewExtras] = useState(() => loadReviewExtras(null));
   const [syncing, setSyncing] = useState('');
   const [syncMessage, setSyncMessage] = useState('');
   const [syncError, setSyncError] = useState(false);
@@ -287,9 +312,6 @@ function App() {
 
   const insightInFlightRef = useRef(new Set());
   const classificationInFlightRef = useRef(new Set());
-  // Tracks non-AI problems already reclassified in this session so the load
-  // effect cannot loop when the deterministic fallback keeps `categorizedBy`
-  // as `auto`.
   const reclassifiedOnceRef = useRef(new Set());
 
   const needsClassification = useCallback((p) => {
@@ -299,8 +321,6 @@ function App() {
     return !reclassifiedOnceRef.current.has(p.id);
   }, []);
 
-  // Newly synced problems get one AI classification each; failures stay silent
-  // so a sync never fails because the AI service is unavailable.
   const autoClassifyRows = useCallback((rows) => {
     const classify = autoClassifyRef.current;
     if (!classify || !rows?.length) return;
@@ -309,8 +329,6 @@ function App() {
       .catch((err) => console.warn('[auto-classify]', err?.message || err));
   }, []);
 
-  // Generate-once & save-forever Trick & Complexity summaries in background
-  // for newly synced/added problems that do not yet have `aiInsight`.
   const autoGenerateInsights = useCallback((rows) => {
     if (!rows?.length || !getAiKeyStatus().ready) return;
     const pending = rows
@@ -345,7 +363,6 @@ function App() {
     })();
   }, []);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+K focuses search, Esc closes topmost modal
   useEffect(() => {
     const onKeyDown = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -354,8 +371,7 @@ function App() {
         searchInputRef.current?.select();
       } else if (e.key === 'Escape') {
         if (confirmDialog) setConfirmDialog(null);
-        else if (milestoneModal) setMilestoneModal(false);
-        else if (addPlatModal) setAddPlatModal(false);
+        else if (milestoneModal) setMilestoneModal(null);
         else if (modal) setModal(false);
         else if (notesModalProblem) setNotesModalProblem(null);
         else if (celebrationData) setCelebrationData(null);
@@ -367,20 +383,13 @@ function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmDialog, milestoneModal, addPlatModal, modal, notesModalProblem, celebrationData]);
+  }, [confirmDialog, milestoneModal, modal, notesModalProblem, celebrationData]);
 
-  // Persist settings to scoped localStorage
   useEffect(() => {
     if (!authReady) return;
     saveSettingsForScope(user?.uid || null, settings);
   }, [settings, user?.uid, authReady]);
 
-  // Reload the optional "pull more" extras whenever the active account changes.
-  useEffect(() => {
-    setReviewExtras(loadReviewExtras(user?.uid || null));
-  }, [user?.uid]);
-
-  // Auth listener with full state isolation between accounts
   useEffect(() => {
     if (!auth) {
       setAuthReady(true);
@@ -404,7 +413,6 @@ function App() {
       setUser(u);
 
       if (u && db) {
-        // Clear any previous user's in-memory state immediately before loading Firestore
         setProblems([]);
         setCfData({ handle: '', profile: null, contests: [] });
         setSettings(defaultSettings);
@@ -414,24 +422,20 @@ function App() {
           const userSnap = await getDoc(doc(db, 'users', u.uid));
           if (userSnap.exists()) {
             const data = userSnap.data();
-            if (data.settings) {
+            if (data.settings || data.handlesLocked !== undefined) {
               const loadedSettings = {
                 ...defaultSettings,
-                ...data.settings,
-                handles: data.settings.handles || {},
-                platforms:
-                  Array.isArray(data.settings.platforms) && data.settings.platforms.length
-                    ? data.settings.platforms
-                    : ['LeetCode', 'Codeforces'],
-                userAddedPlatforms: Array.isArray(data.settings.userAddedPlatforms)
-                  ? data.settings.userAddedPlatforms
-                  : [],
-                customTopics: Array.isArray(data.settings.customTopics) ? data.settings.customTopics : [],
-                milestone: data.settings.milestone || null,
+                ...(data.settings || {}),
+                handles: data.settings?.handles || {},
+                handlesLocked:
+                  data.handlesLocked !== undefined
+                    ? Boolean(data.handlesLocked)
+                    : Boolean(data.settings?.handlesLocked),
+                platforms: [...SUPPORTED_PLATFORMS],
+                customTopics: Array.isArray(data.settings?.customTopics) ? data.settings.customTopics : [],
+                lcMilestone: data.settings?.lcMilestone || null,
+                cfMilestone: data.settings?.cfMilestone || null,
               };
-              // A login completed through the new onboarding flow may mark
-              // onboarding complete before this async Firestore read returns.
-              // Never let a stale snapshot send that user back to onboarding.
               setSettings((prev) =>
                 prev.onboardingComplete && !loadedSettings.onboardingComplete ? prev : loadedSettings
               );
@@ -461,7 +465,6 @@ function App() {
     });
   }, [abortSync]);
 
-  // Problems snapshot / scoped localStorage sync
   useEffect(() => {
     if (!authReady) return;
     if (!user || !db) {
@@ -485,7 +488,6 @@ function App() {
     );
   }, [user, authReady, notify]);
 
-  // Persist cfData locally in local mode
   useEffect(() => {
     if (!authReady) return;
     if (!user || !db) {
@@ -493,8 +495,6 @@ function App() {
     }
   }, [cfData, user, authReady]);
 
-  // Persist the imported planner locally in local mode (Firestore handles the
-  // signed-in path in savePlanner).
   useEffect(() => {
     if (!authReady) return;
     if (!user || !db) {
@@ -511,8 +511,6 @@ function App() {
     setAuthLoading(true);
     try {
       const credential = await signInWithPopup(auth, googleProvider);
-      // The auth listener is async. Pin the authenticated user immediately so
-      // onboarding can persist the first settings write to the correct uid.
       if (credential?.user) {
         setUser(credential.user);
         userRef.current = credential.user;
@@ -557,7 +555,11 @@ function App() {
     const activeUser = userRef.current;
     if (activeUser && db) {
       try {
-        await setDoc(doc(db, 'users', activeUser.uid), { settings: next }, { merge: true });
+        await setDoc(
+          doc(db, 'users', activeUser.uid),
+          { settings: next, handlesLocked: Boolean(next.handlesLocked) },
+          { merge: true }
+        );
       } catch (err) {
         console.error('[firestore] saveSettings error:', err);
       }
@@ -565,9 +567,6 @@ function App() {
     return next;
   }, []);
 
-  /**
-   * Immediately clear synced Codeforces state (local + Firestore) when handle changes or disconnects.
-   */
   const clearCodeforcesSyncedState = useCallback(async () => {
     const activeUser = userRef.current;
     const staleCfDocs = problemsRef.current.filter(isSyncedCodeforcesProblem);
@@ -610,7 +609,7 @@ function App() {
   }, [notesModalProblem, practiceProblem]);
 
   const syncProfile = useCallback(
-    async (platform, { silent = false, overrideHandle = null } = {}) => {
+    async (platform, { silent = false, overrideHandle = null, forceRefresh = false } = {}) => {
       const rawHandle = (overrideHandle ?? settingsRef.current.handles?.[platform] ?? '').trim();
       if (!rawHandle && platform !== 'LeetCode') {
         if (!silent) {
@@ -618,6 +617,14 @@ function App() {
           setSyncMessage(`Enter your ${platform} handle first.`);
         }
         return;
+      }
+
+      if (platform === 'Codeforces' && forceRefresh) {
+        if (!silent) setSyncMessage('Force refreshing from Codeforces…');
+        try {
+          localStorage.removeItem(scopedKey('algolog-cf-data-v1', userRef.current?.uid || null));
+        } catch {}
+        setCfData({ handle: '', profile: null, contests: [] });
       }
 
       abortSync(platform);
@@ -642,7 +649,6 @@ function App() {
           const targetNormalized = cleanInputHandle.toLowerCase();
           const handleChanged = Boolean(activeNormalized && activeNormalized !== targetNormalized);
 
-          // If user switched to a different Codeforces handle, clear previous handle's data immediately
           if (handleChanged) {
             await clearCodeforcesSyncedState();
           }
@@ -654,19 +660,16 @@ function App() {
 
           lastAutoSyncedCfHandle.current = result.handle;
 
-          // Build lookup ONLY for records belonging to THIS handle (never cross-contaminate another user)
           const sameHandleExisting = new Map();
           const staleCfIdsToDelete = [];
 
           for (const p of problemsRef.current) {
             if (!isSyncedCodeforcesProblem(p)) continue;
             const pHandle = (p.syncedHandle || '').toLowerCase();
-            // Only preserve notes/progress if this record belongs to the exact same CF handle (or legacy first migration when handle matches)
             const belongsToTarget = pHandle === result.normalizedHandle || (!pHandle && !handleChanged);
             if (belongsToTarget) {
-              const key = p.contestId && p.index ? `${p.contestId}-${String(p.index).toUpperCase()}` : p.sourceId;
+              const key = getCodeforcesProblemKey(p);
               if (key && !sameHandleExisting.has(key)) sameHandleExisting.set(key, p);
-              if (p.id !== `cf-${key}`) staleCfIdsToDelete.push(p.id);
             } else {
               staleCfIdsToDelete.push(p.id);
             }
@@ -677,25 +680,23 @@ function App() {
 
           const mergedCfProblems = result.problems.map((p) => {
             importedIds.add(p.id);
-            const matchKey = `${p.contestId}-${p.index}`;
-            const existing = sameHandleExisting.get(p.id) || sameHandleExisting.get(matchKey);
+            const matchKey = getCodeforcesProblemKey(p);
+            const existing = sameHandleExisting.get(matchKey) || sameHandleExisting.get(p.id);
             if (!existing) {
               newCount++;
               return p;
             }
             const rev = getProblemReviewState(existing);
-            const revState =
-              rev.status === 'mastered' ? 'mastered' : rev.status === 'backlog' ? 'backlog' : 'active';
+            const revState = rev.status === 'mastered' ? 'mastered' : 'active';
             return {
               ...p,
               solvedAt: p.solvedTimestamp ? p.solvedAt : existing.solvedAt || p.solvedAt,
               solvedTimestamp: p.solvedTimestamp || existing.solvedTimestamp || 0,
+              solvedAtEstimated: p.solvedTimestamp ? false : existing.solvedAtEstimated ?? true,
               latestAcId: p.latestAcId || existing.latestAcId || null,
               submittedCode: existing.submittedCode || '',
               submittedLangLabel: existing.submittedLangLabel || '',
               topics: existing.customAssigned ? existing.topics : p.topics,
-              // Keep the AI pattern assignment across re-syncs so each problem
-              // is only classified once.
               primaryCategory: existing.primaryCategory || p.primaryCategory || null,
               subPattern: existing.subPattern || p.subPattern || '',
               categorizedAt: existing.categorizedAt || null,
@@ -707,6 +708,7 @@ function App() {
               mastered: rev.status === 'mastered',
               masteredAt: existing.masteredAt || null,
               lastReviewedAt: existing.lastReviewedAt || null,
+              lastPracticedAt: existing.lastPracticedAt || '',
               reviewStage: rev.reviewStage,
               nextReviewDate: rev.nextReviewDate,
               reviewCount: rev.reviewCount,
@@ -714,7 +716,6 @@ function App() {
             };
           });
 
-          // Remove any old CF synced records that are no longer valid (gym, ongoing, duplicate slug IDs, or other handle)
           for (const p of problemsRef.current) {
             if (isSyncedCodeforcesProblem(p) && !importedIds.has(p.id)) {
               staleCfIdsToDelete.push(p.id);
@@ -729,15 +730,19 @@ function App() {
             handle: result.handle,
             profile: result.profile,
             contests: result.contests,
+            extensionConnected: Boolean(result.extensionConnected),
+            authenticatedSolvedCount: Number(result.authenticatedSolvedCount) || 0,
+            publicSolvedCount: Number(result.publicSolvedCount) || 0,
+            syncedAt: new Date().toISOString(),
             excludedCounts: result.excludedCounts || { gym: 0, ongoing: 0, privateContest: 0 },
           };
 
           if (syncGenRef.current[platform] !== myGen) return;
 
           setCfData(nextCfData);
+          setProblems(nextRows);
 
           if (activeUser && db) {
-            // Delete stale/other-handle CF docs first, then batch upsert current handle's docs
             for (let offset = 0; offset < uniqueStaleIds.length; offset += 400) {
               const delBatch = writeBatch(db);
               uniqueStaleIds.slice(offset, offset + 400).forEach((id) => {
@@ -754,20 +759,21 @@ function App() {
             }
             await setDoc(doc(db, 'users', activeUser.uid), { cfData: nextCfData }, { merge: true });
           } else {
-            setProblems(nextRows);
             saveProblemsForScope(null, nextRows);
             saveCfDataForScope(null, nextCfData);
           }
 
-          // Classify anything that is missing a category or still carries a
-          // stale non-AI assignment.
           autoClassifyRows(mergedCfProblems);
           autoGenerateInsights(mergedCfProblems.filter((p) => !p.aiInsight?.coreTrick));
 
           if (!silent) {
+            const privateCount = Number(result.authenticatedSolvedCount) || 0;
+            const extensionNote = result.extensionConnected
+              ? ` · ${privateCount} via authenticated browser history`
+              : ' · install the AlgoLog extension for private-group solves';
             setSyncError(false);
             setSyncMessage(
-              `Synced @${result.handle}: ${mergedCfProblems.length} verified problems & ${result.contests.length} rated contests.`
+              `Synced @${result.handle}: ${mergedCfProblems.length} verified problems & ${result.contests.length} rated contests${extensionNote}.`
             );
             notify(`${mergedCfProblems.length} Codeforces problems synced`);
           } else if (newCount > 0) {
@@ -787,6 +793,7 @@ function App() {
               const rawTs = Number(q.solvedTimestamp) || 0;
               const ts = rawTs > 1e12 ? Math.floor(rawTs / 1000) : rawTs;
               const dateStr = ts ? formatTimestampDate(ts) : '';
+              const nextReviewDate = ts ? formatTimestampDate(ts + 86400) : null;
               return {
                 id: `lc-${q.titleSlug}`,
                 sourceId: q.titleSlug,
@@ -803,11 +810,11 @@ function App() {
                 attempts: 1,
                 notes: '',
                 url: `https://leetcode.com/problems/${q.titleSlug}/`,
-                reviewState: 'backlog',
+                reviewState: 'active',
                 reviewStage: 0,
-                nextReviewDate: null,
+                nextReviewDate,
                 reviewCount: 0,
-                reviewDates: [],
+                reviewDates: nextReviewDate ? [nextReviewDate] : [],
               };
             });
           } else {
@@ -834,10 +841,6 @@ function App() {
             if (!json.data?.matchedUser) throw new Error(`No public LeetCode profile found for "${rawHandle}".`);
 
             const list = json.data.recentAcSubmissionList || [];
-            // LeetCode returns newest accepted submissions first. Collapse
-            // repeated submissions of the same problem to the earliest
-            // accepted instant available in this window so the row represents
-            // the actual solve rather than a later re-submission.
             const uniqueBySlug = new Map();
             for (const submission of list) {
               if (!submission?.titleSlug) continue;
@@ -882,6 +885,7 @@ function App() {
               const q = slugIdx !== -1 ? details[`q${slugIdx}`] : null;
               const ts = Number(x.timestamp) || 0;
               const dateStr = ts ? formatTimestampDate(ts) : getLocalDateStr(0);
+              const nextReviewDate = ts ? formatTimestampDate(ts + 86400) : null;
               return {
                 id: `lc-${x.titleSlug}`,
                 sourceId: x.titleSlug,
@@ -897,11 +901,11 @@ function App() {
                 attempts: 1,
                 notes: '',
                 url: `https://leetcode.com/problems/${x.titleSlug}/`,
-                reviewState: 'backlog',
+                reviewState: 'active',
                 reviewStage: 0,
-                nextReviewDate: null,
+                nextReviewDate,
                 reviewCount: 0,
-                reviewDates: [],
+                reviewDates: nextReviewDate ? [nextReviewDate] : [],
               };
             });
           }
@@ -919,9 +923,6 @@ function App() {
             if (existing) {
               const existingTs = Number(existing.solvedTimestamp) || 0;
               const nextTs = Number(p.solvedTimestamp) || 0;
-              // A real submission timestamp always beats a stored estimate. Two
-              // real timestamps keep the earliest solve; an estimate is only
-              // reused when nothing better exists.
               const existingIsExact = existingTs > 0 && !existing.solvedAtEstimated;
               let mergedTs = 0;
               if (nextTs > 0 && existingIsExact) mergedTs = Math.min(existingTs, nextTs);
@@ -944,12 +945,7 @@ function App() {
                 notes: existing.notes || p.notes,
                 savedCode: existing.savedCode || '',
                 savedLang: existing.savedLang || 'cpp',
-                reviewState:
-                  existingRevState.status === 'mastered'
-                    ? 'mastered'
-                    : existingRevState.status === 'backlog'
-                    ? 'backlog'
-                    : 'active',
+                reviewState: existingRevState.status === 'mastered' ? 'mastered' : 'active',
                 mastered: existingRevState.status === 'mastered',
                 masteredAt: existing.masteredAt || null,
                 lastReviewedAt: existing.lastReviewedAt || null,
@@ -962,10 +958,6 @@ function App() {
             existingMap.set(p.id, mergedItem);
           });
 
-          // Only the latest ~20 accepted submissions carry exact timestamps.
-          // Everything older keeps its relative order and gets a monotonic
-          // historical stamp so oldest-first really starts at the earliest
-          // solve and newest-first at the latest one.
           const lcRows = [...existingMap.values()].filter((p) => p.platform === 'LeetCode');
           const otherRows = problemsRef.current.filter((p) => p.platform !== 'LeetCode');
           const timestampBefore = new Map(lcRows.map((p) => [p.id, Number(p.solvedTimestamp) || 0]));
@@ -995,7 +987,6 @@ function App() {
           autoClassifyRows(rowsToPersist);
           autoGenerateInsights(rowsToPersist.filter((p) => !p.aiInsight?.coreTrick));
 
-          // Background fetch submitted code for recent LeetCode solves that have latestAcId
           if (window.chrome?.runtime?.sendMessage && EXTENSION_ID && EXTENSION_ID !== 'YOUR_COPIED_EXTENSION_ID') {
             const needCode = orderedLcRows
               .filter((p) => p.latestAcId && !p.submittedCode)
@@ -1065,7 +1056,6 @@ function App() {
     [abortSync, autoClassifyRows, autoGenerateInsights, cfData.handle, clearCodeforcesSyncedState, notify]
   );
 
-  // Initial silent LeetCode sync on mount/auth
   useEffect(() => {
     if (!authReady || didInitialLcSync.current) return;
     if (!settings.handles?.LeetCode && EXTENSION_ID === 'YOUR_COPIED_EXTENSION_ID') return;
@@ -1073,13 +1063,12 @@ function App() {
     syncProfile('LeetCode', { silent: true });
   }, [authReady, settings.handles?.LeetCode, syncProfile]);
 
-  // Initial silent Codeforces sync ONLY when a committed Codeforces handle exists and hasn't been auto-synced yet
   useEffect(() => {
     if (!authReady) return;
     const cfHandle = (settings.handles?.Codeforces || '').trim();
     if (!cfHandle || cfHandle === lastAutoSyncedCfHandle.current) return;
     lastAutoSyncedCfHandle.current = cfHandle;
-    syncProfile('Codeforces', { silent: true, overrideHandle: cfHandle });
+    syncProfile('Codeforces', { silent: true, overrideHandle: cfHandle, forceRefresh: true });
   }, [authReady, settings.handles?.Codeforces, syncProfile]);
 
   useEffect(() => {
@@ -1106,7 +1095,6 @@ function App() {
 
       const prevHandle = (settingsRef.current.handles?.Codeforces || '').trim();
       if (prevHandle && prevHandle.toLowerCase() !== cleanHandle.toLowerCase()) {
-        // Immediately isolate state before switching active handle
         await clearCodeforcesSyncedState();
       }
       lastAutoSyncedCfHandle.current = cleanHandle;
@@ -1114,7 +1102,7 @@ function App() {
         ...prev,
         handles: { ...prev.handles, Codeforces: cleanHandle },
       }));
-      await syncProfile('Codeforces', { silent: false, overrideHandle: cleanHandle });
+      await syncProfile('Codeforces', { silent: false, overrideHandle: cleanHandle, forceRefresh: true });
       return;
     }
 
@@ -1127,74 +1115,6 @@ function App() {
     } else if (trimmed) {
       notify(`Saved ${platform} handle`);
     }
-  };
-
-  const confirmAndAddPlatform = (platformName, handleId) => {
-    const cleanName = platformName.trim();
-    const cleanHandle = (handleId || '').trim();
-    if (!cleanName) return;
-
-    setConfirmDialog({
-      title: `Add ${cleanName} to Workspace?`,
-      message: cleanHandle
-        ? `Add ${cleanName} with handle "${cleanHandle}" and open its dashboard?`
-        : `Add ${cleanName} to your sidebar and create its dashboard?`,
-      confirmLabel: `Add ${cleanName}`,
-      danger: false,
-      onConfirm: async () => {
-        await saveSettings((prev) => {
-          const nextPlatforms = prev.platforms.some((p) => p.toLowerCase() === cleanName.toLowerCase())
-            ? prev.platforms
-            : [...prev.platforms, cleanName];
-          const nextUserAdded = [...new Set([...(prev.userAddedPlatforms || []), cleanName])];
-          const nextHandles = cleanHandle ? { ...prev.handles, [cleanName]: cleanHandle } : prev.handles;
-          return {
-            ...prev,
-            platforms: nextPlatforms,
-            userAddedPlatforms: nextUserAdded,
-            handles: nextHandles,
-          };
-        });
-
-        setAddPlatModal(false);
-        setSelectedPlatform(cleanName);
-        setView('PlatformDashboard');
-        notify(`Added ${cleanName}`);
-
-        if (cleanHandle && (cleanName === 'LeetCode' || cleanName === 'Codeforces')) {
-          syncProfile(cleanName, { silent: false, overrideHandle: cleanHandle });
-        }
-      },
-    });
-  };
-
-  const confirmAndRemovePlatform = (platformName) => {
-    setConfirmDialog({
-      title: `Remove ${platformName}?`,
-      message: `Remove ${platformName} and disconnect its handle from your workspace?`,
-      confirmLabel: `Remove ${platformName}`,
-      danger: true,
-      onConfirm: async () => {
-        await saveSettings((prev) => {
-          const nextPlatforms = (prev.platforms || []).filter((p) => p !== platformName);
-          const nextUserAdded = (prev.userAddedPlatforms || []).filter((p) => p !== platformName);
-          const nextHandles = { ...(prev.handles || {}) };
-          delete nextHandles[platformName];
-          return {
-            ...prev,
-            platforms: nextPlatforms,
-            userAddedPlatforms: nextUserAdded,
-            handles: nextHandles,
-          };
-        });
-
-        if (selectedPlatform === platformName) {
-          setSelectedPlatform('LeetCode');
-          setView('Dashboard');
-        }
-        notify(`Removed ${platformName}`);
-      },
-    });
   };
 
   const confirmAndDisconnectHandle = (platformName) => {
@@ -1228,18 +1148,18 @@ function App() {
     const updated = { ...p, ...patch };
     try {
       if (user && db) {
-        await setDoc(doc(db, 'users', user.uid, 'problems', p.id), updated, { merge: true });
+        // Persist only the changed keys so concurrent updates (submitted code,
+        // review state, notes) never clobber each other.
+        await setDoc(doc(db, 'users', user.uid, 'problems', p.id), patch, { merge: true });
       } else {
         setProblems((prev) => {
-          const rows = prev.map((x) => (x.id === p.id ? updated : x));
+          const rows = prev.map((x) => (x.id === p.id ? { ...x, ...patch } : x));
           saveProblemsForScope(null, rows);
           return rows;
         });
       }
-      if (notesModalProblem?.id === p.id) setNotesModalProblem(updated);
-      if (practiceProblem?.id === p.id) setPracticeProblem(updated);
-      // A freshly accepted solution gets its Trick & Complexity summary queued
-      // once in the background; later opens read the cached copy.
+      setNotesModalProblem((curr) => (curr?.id === p.id ? { ...curr, ...patch } : curr));
+      setPracticeProblem((curr) => (curr?.id === p.id ? { ...curr, ...patch } : curr));
       if (patch.submittedCode && !updated.aiInsight?.coreTrick) {
         autoGenerateInsights([updated]);
       }
@@ -1250,10 +1170,6 @@ function App() {
     }
   };
 
-  /**
-   * Planner persistence: `users/{uid}.planner` in Firestore when signed in,
-   * scoped localStorage otherwise.
-   */
   const savePlanner = async (nextPlan) => {
     setPlanner(nextPlan);
     savePlannerForScope(user?.uid || null, nextPlan);
@@ -1269,7 +1185,6 @@ function App() {
     notify(nextPlan ? 'Planner updated' : 'Plan removed');
   };
 
-  /** Persist category assignments so each problem is classified only once. */
   const persistClassifications = useCallback(async (assignments = []) => {
     if (!assignments.length) return;
     const byId = new Map(assignments.map((a) => [a.id, a]));
@@ -1316,11 +1231,6 @@ function App() {
     });
   }, []);
 
-  /**
-   * Full-auto classification: semantic categorization first, then the
-   * deterministic platform-tag mapping for anything the service could not
-   * resolve. Every problem ends up in one of the 16 core categories.
-   */
   const classifyProblemRows = useCallback(
     async (rows) => {
       const pending = (rows || []).filter(
@@ -1333,10 +1243,6 @@ function App() {
         reclassifiedOnceRef.current.add(p.id);
       });
       try {
-        // Curated slug/title rules are authoritative for the canonical
-        // problems (Coin Change → 1-D DP, 3Sum → Two Pointers, ...). Resolve
-        // those deterministically and reserve the semantic classifier for
-        // everything else.
         const ruleAssigned = [];
         const aiPending = [];
         for (const p of pending) {
@@ -1434,13 +1340,8 @@ function App() {
     }
   };
 
-  // Deduplicated canonical problems list for accurate analytics, counts, and tables
-  const uniqueProblems = useMemo(() => deduplicateProblems(problems), [problems]);
+  const uniqueProblems = useMemo(() => getCanonicalProblems(problems), [problems]);
 
-  // Full-auto categorization on every load/sync: anything without a canonical
-  // pattern, or still carrying a stale non-AI assignment, is classified in the
-  // background (semantic first, deterministic tag mapping as the immediate
-  // fallback). The once-per-session guard prevents a persist → effect loop.
   useEffect(() => {
     if (!authReady) return;
     const pending = uniqueProblems.filter(needsClassification);
@@ -1468,33 +1369,28 @@ function App() {
     [uniqueProblems]
   );
 
-  const activeExtraPulled =
-    reviewExtras.date === getLocalDateStr(0) ? reviewExtras.extraPulled : 0;
+  const dailyReviewCap = normalizeDailyCap(settings.dailyReviewCap);
 
-  const reviewQueue = useMemo(
-    () =>
-      buildReviewQueue(uniqueProblems, {
-        dailyCap: normalizeDailyCap(settings.dailyReviewCap),
-        extraPulled: activeExtraPulled,
-      }),
-    [uniqueProblems, settings.dailyReviewCap, activeExtraPulled]
-  );
+  const reviewQueue = useMemo(() => {
+    const built = buildReviewQueue(uniqueProblems, { dailyCap: dailyReviewCap });
+    if (built && Array.isArray(built.queue)) return built;
+    return {
+      todayStr: getLocalDateStr(0),
+      dailyCap: dailyReviewCap,
+      target: dailyReviewCap,
+      queue: [],
+      completedToday: [],
+      newToday: [],
+      dueReviews: [],
+      scheduledCount: 0,
+      completedCount: 0,
+      remainingCount: 0,
+    };
+  }, [uniqueProblems, dailyReviewCap]);
 
   const due = reviewQueue.remainingCount;
-  const reviewBacklogCount = reviewQueue.backlogRemaining;
-  const reviewCompletedCount = reviewQueue.completedCount;
-  const reviewTarget = reviewQueue.target;
 
   const streak = useMemo(() => computeCurrentStreak(uniqueProblems), [uniqueProblems]);
-
-  const milestoneStats = useMemo(
-    () => ({
-      solved: uniqueProblems.length,
-      cfRating: cfData.profile?.rating || 0,
-      streak,
-    }),
-    [uniqueProblems.length, cfData.profile?.rating, streak]
-  );
 
   const persistReviewRating = async (problem, rating, { silent = false } = {}) => {
     const advancement = applyReviewRating(problem, rating);
@@ -1539,30 +1435,16 @@ function App() {
     notify(`${problem.title} · ${label}`);
   };
 
-  const pullMoreReviews = () => {
-    const nextExtra = activeExtraPulled + 3;
-    const next = { date: getLocalDateStr(0), extraPulled: nextExtra };
-    setReviewExtras(next);
-    saveReviewExtras(user?.uid || null, nextExtra);
-    notify('Pulled 3 more problems from the backlog');
-  };
+  const sidebarPlatforms = SUPPORTED_PLATFORMS;
 
-  const sidebarPlatforms = useMemo(() => {
-    const solvedPlatforms = new Set(uniqueProblems.map((p) => p.platform).filter(Boolean));
-    const configured = (settings.platforms || []).filter(
-      (p) =>
-        p === 'LeetCode' ||
-        p === 'Codeforces' ||
-        solvedPlatforms.has(p) ||
-        !legacyAutoPlatforms.has(p) ||
-        settings.userAddedPlatforms?.includes(p)
-    );
-    return [...new Set(['LeetCode', 'Codeforces', ...configured, ...solvedPlatforms])];
-  }, [settings.platforms, settings.userAddedPlatforms, uniqueProblems]);
+  const platformSolvedCounts = useMemo(
+    () => ({
+      LeetCode: uniqueProblems.filter((p) => samePlatform(p.platform, 'LeetCode')).length,
+      Codeforces: uniqueProblems.filter((p) => samePlatform(p.platform, 'Codeforces')).length,
+    }),
+    [uniqueProblems]
+  );
 
-  // Platform filtering must always default cleanly to "All platforms". If the
-  // selected platform is no longer in the workspace, fall back instead of
-  // silently rendering an empty Problems page.
   useEffect(() => {
     if (filter === 'All platforms') return;
     if (sidebarPlatforms.some((platform) => samePlatform(platform, filter))) return;
@@ -1579,7 +1461,6 @@ function App() {
   ];
 
   const changeView = (v) => {
-    // The unified Topics library always opens across every platform.
     if (v === 'Topics') setFilter('All platforms');
     setView(v);
     setMobile(false);
@@ -1654,12 +1535,7 @@ function App() {
         </nav>
 
         <div className="side-section">
-          <div className="section-title">
-            PLATFORMS
-            <button className="tiny-add" title="Add another platform" onClick={() => setAddPlatModal(true)}>
-              <Plus size={13} strokeWidth={1.5} />
-            </button>
-          </div>
+          <div className="section-title">PLATFORMS</div>
           <button
             className={`platform-link ${view === 'Dashboard' ? 'selected' : ''}`}
             onClick={() => {
@@ -1678,15 +1554,13 @@ function App() {
                 view === 'PlatformDashboard' && selectedPlatform === platform ? 'selected' : ''
               }`}
               onClick={() => {
-                // Selecting a platform also scopes the Problems page to it, so
-                // "Codeforces" reveals every synced Codeforces problem there too.
                 setSelectedPlatform(platform);
                 setFilter(platform);
                 changeView('PlatformDashboard');
               }}
             >
               <span className={`platform-dot ${platform === 'LeetCode' ? 'lc-dot' : 'cf-dot'}`}>
-                {platform === 'LeetCode' ? 'L' : platform === 'Codeforces' ? 'C' : platform[0]?.toUpperCase()}
+                {platform === 'LeetCode' ? 'L' : 'C'}
               </span>
               <span>{platform}</span>
               <span className="platform-count">
@@ -1697,18 +1571,11 @@ function App() {
         </div>
 
         <div className="sidebar-bottom">
-          <MilestoneSidebarCard
-            milestone={settings.milestone}
-            stats={milestoneStats}
-            onOpenConfig={() => setMilestoneModal(true)}
-          />
-
           {user ? (
             <div className="profile-row" style={{ cursor: 'default' }}>
               <div className="avatar">{user.displayName?.[0] || 'U'}</div>
               <div className="profile-name">
                 <b>{user.displayName || user.email}</b>
-                <small>{syncing ? `Syncing ${syncing}…` : 'Synced with Firebase'}</small>
               </div>
               <button className="icon-btn" title="Sign out" onClick={handleSignOut}>
                 <LogOut size={14} strokeWidth={1.5} />
@@ -1804,7 +1671,7 @@ function App() {
                         }}
                       >
                         <span className={`platform-mini ${p.platform === 'LeetCode' ? 'mini-lc' : 'mini-cf'}`}>
-                          {p.platform === 'LeetCode' ? 'L' : p.platform === 'Codeforces' ? 'C' : p.platform[0]}
+                          {p.platform === 'LeetCode' ? 'L' : 'C'}
                         </span>
                         <span className="qs-title">{p.title}</span>
                         <span className="qs-meta">{p.difficulty}</span>
@@ -1834,16 +1701,11 @@ function App() {
                 streak={streak}
                 topics={topics}
                 due={due}
-                backlog={reviewBacklogCount}
-                reviewCompleted={reviewCompletedCount}
-                reviewTarget={reviewTarget}
+                dailyCap={dailyReviewCap}
                 cfProfile={cfData.profile}
                 uid={user?.uid || null}
                 planner={planner}
                 openPlanner={() => changeView('Planner')}
-                milestone={settings.milestone}
-                milestoneStats={milestoneStats}
-                onOpenMilestone={() => setMilestoneModal(true)}
                 setView={changeView}
                 openAdd={() => setModal(true)}
                 openNotes={setNotesModalProblem}
@@ -1867,6 +1729,9 @@ function App() {
                   setPracticeProblem(p);
                 }}
                 uid={user?.uid || null}
+                milestone={selectedPlatform === 'Codeforces' ? settings.cfMilestone : settings.lcMilestone}
+                onOpenMilestone={() => setMilestoneModal(selectedPlatform)}
+                streak={streak}
               />
             ) : view === 'Planner' ? (
               <PlannerPage
@@ -1874,6 +1739,10 @@ function App() {
                 problems={uniqueProblems}
                 onSavePlan={savePlanner}
                 onDeletePlan={() => savePlanner(null)}
+                onOpenPractice={(p) => {
+                  setPracticeIsRevision(false);
+                  setPracticeProblem(p);
+                }}
               />
             ) : view === 'Topics' ? (
               <PatternLibrary
@@ -1901,6 +1770,7 @@ function App() {
                 problems={uniqueProblems}
                 month={month}
                 setMonth={setMonth}
+                dailyCap={dailyReviewCap}
                 onOpenNotes={setNotesModalProblem}
                 onPractice={(p) => {
                   setPracticeIsRevision(false);
@@ -1914,18 +1784,17 @@ function App() {
             ) : view === 'Settings' ? (
               <SettingsPage
                 settings={settings}
+                user={user}
                 syncing={syncing}
                 syncMessage={syncMessage}
                 syncError={syncError}
                 onSaveHandle={handleSaveHandleFromSettings}
                 syncProfile={syncProfile}
-                openAddPlatformModal={() => setAddPlatModal(true)}
-                removePlatform={confirmAndRemovePlatform}
                 disconnectHandle={confirmAndDisconnectHandle}
                 sidebarPlatforms={sidebarPlatforms}
                 onOpenWizard={() => setForceWizard(true)}
                 onSignOut={handleSignOut}
-                dailyCap={normalizeDailyCap(settings.dailyReviewCap)}
+                dailyCap={dailyReviewCap}
                 onChangeDailyCap={(value) =>
                   saveSettings((prev) => ({ ...prev, dailyReviewCap: normalizeDailyCap(value) }))
                 }
@@ -1933,9 +1802,7 @@ function App() {
             ) : (
               <RevisionQueueView
                 problems={uniqueProblems}
-                dailyCap={normalizeDailyCap(settings.dailyReviewCap)}
-                extraPulled={activeExtraPulled}
-                onPullMore={pullMoreReviews}
+                dailyCap={dailyReviewCap}
                 onRateRevision={handleRateRevision}
                 onStartRevisionPractice={(p) => {
                   setPracticeIsRevision(true);
@@ -1949,27 +1816,28 @@ function App() {
         </div>
       </main>
 
-      {addPlatModal && (
-        <AddPlatformWizardModal
-          existingPlatforms={sidebarPlatforms}
-          onClose={() => setAddPlatModal(false)}
-          onConfirmRequest={confirmAndAddPlatform}
-        />
-      )}
-
       {milestoneModal && (
         <MilestoneConfigModal
-          milestone={settings.milestone}
-          stats={milestoneStats}
-          onClose={() => setMilestoneModal(false)}
+          milestone={milestoneModal === 'Codeforces' ? settings.cfMilestone : settings.lcMilestone}
+          stats={{
+            solved: platformSolvedCounts[milestoneModal] || 0,
+            cfRating: cfData.profile?.rating || 0,
+            streak,
+          }}
+          types={milestoneModal === 'Codeforces' ? ['cf_rating', 'cf_solved'] : ['solved']}
+          milestoneKey={milestoneModal === 'Codeforces' ? 'cfMilestone' : 'lcMilestone'}
+          platformLabel={milestoneModal}
+          onClose={() => setMilestoneModal(null)}
           onSave={async (nextMilestone) => {
-            await saveSettings((prev) => ({ ...prev, milestone: nextMilestone }));
-            setMilestoneModal(false);
+            const key = milestoneModal === 'Codeforces' ? 'cfMilestone' : 'lcMilestone';
+            await saveSettings((prev) => ({ ...prev, [key]: nextMilestone }));
+            setMilestoneModal(null);
             notify('Milestone updated');
           }}
           onClear={async () => {
-            await saveSettings((prev) => ({ ...prev, milestone: null }));
-            setMilestoneModal(false);
+            const key = milestoneModal === 'Codeforces' ? 'cfMilestone' : 'lcMilestone';
+            await saveSettings((prev) => ({ ...prev, [key]: null }));
+            setMilestoneModal(null);
             notify('Milestone cleared');
           }}
         />
@@ -2037,116 +1905,6 @@ function App() {
   );
 }
 
-function AddPlatformWizardModal({ existingPlatforms, onClose, onConfirmRequest }) {
-  const [step, setStep] = useState(1);
-  const [selectedName, setSelectedName] = useState('');
-  const [customName, setCustomName] = useState('');
-  const [handleId, setHandleId] = useState('');
-
-  const availablePresets = PRESET_PLATFORMS.filter(
-    (p) => !existingPlatforms.some((e) => e.toLowerCase() === p.toLowerCase())
-  );
-
-  const chosenPlatform = (selectedName || customName).trim();
-
-  return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" style={{ maxWidth: 460 }}>
-        <div className="modal-heading">
-          <div>
-            <div className="detail-platform">STEP {step} OF 2 · ADD PLATFORM</div>
-            <h2>{step === 1 ? 'Choose a coding platform' : `Connect ${chosenPlatform}`}</h2>
-          </div>
-          <button className="icon-btn" onClick={onClose}>
-            <X size={17} strokeWidth={1.5} />
-          </button>
-        </div>
-
-        {step === 1 ? (
-          <>
-            <p className="muted-copy" style={{ marginBottom: 14 }}>
-              Select one of the supported platforms below or enter a custom platform name:
-            </p>
-            <div className="platform-select-grid">
-              {availablePresets.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  className={`platform-option-card ${selectedName === preset ? 'selected' : ''}`}
-                  onClick={() => {
-                    setSelectedName(preset);
-                    setCustomName('');
-                  }}
-                >
-                  <span className="platform-dot cf-dot">{preset[0]}</span>
-                  <b>{preset}</b>
-                </button>
-              ))}
-            </div>
-
-            <div style={{ marginTop: 14 }}>
-              <label className="notes-label">
-                Or custom platform name
-                <input
-                  value={customName}
-                  onChange={(e) => {
-                    setCustomName(e.target.value);
-                    setSelectedName('');
-                  }}
-                  placeholder="e.g. Kattis, SPOJ, TopCoder"
-                />
-              </label>
-            </div>
-
-            <div className="modal-actions">
-              <button type="button" className="secondary-btn" onClick={onClose}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="primary-btn"
-                disabled={!chosenPlatform}
-                onClick={() => setStep(2)}
-              >
-                Next: Enter Handle <ArrowRight size={14} strokeWidth={1.5} />
-              </button>
-            </div>
-          </>
-        ) : (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              onConfirmRequest(chosenPlatform, handleId);
-            }}
-          >
-            <p className="muted-copy" style={{ marginBottom: 14 }}>
-              Enter your <b>{chosenPlatform}</b> username/ID so its dedicated dashboard can track your solved problems:
-            </p>
-            <label className="notes-label">
-              {chosenPlatform} Username / ID
-              <input
-                autoFocus
-                value={handleId}
-                onChange={(e) => setHandleId(e.target.value)}
-                placeholder={`Your ${chosenPlatform} handle (optional)`}
-              />
-            </label>
-
-            <div className="modal-actions">
-              <button type="button" className="secondary-btn" onClick={() => setStep(1)}>
-                Back
-              </button>
-              <button type="submit" className="primary-btn">
-                Create Dashboard
-              </button>
-            </div>
-          </form>
-        )}
-      </div>
-    </div>
-  );
-}
-
 function ConfirmActionModal({ dialog, onCancel, onConfirm }) {
   return (
     <div
@@ -2192,9 +1950,7 @@ function Dashboard({
   streak,
   topics,
   due,
-  backlog,
-  reviewCompleted,
-  reviewTarget,
+  dailyCap,
   cfProfile,
   uid,
   planner,
@@ -2232,7 +1988,6 @@ function Dashboard({
         </button>
       </div>
 
-      {/* Finova-style hairline KPI strip */}
       <div className="kpi-strip">
         <Stat icon={Target} label="Problems solved" value={solved} foot="deduplicated across platforms" tone="sage" />
         <Stat icon={Activity} label="Total attempts" value={attempts} foot="cumulative submissions" tone="gold" />
@@ -2247,13 +2002,7 @@ function Dashboard({
           icon={BookOpen}
           label="Reviews due"
           value={due}
-          foot={
-            due > 0
-              ? `${due} due today · ${backlog} in backlog`
-              : backlog > 0
-              ? `${reviewCompleted}/${reviewTarget} done · ${backlog} in backlog`
-              : 'All caught up'
-          }
+          foot={`• Daily cap: ${dailyCap} reviews`}
           tone="violet"
         />
       </div>
@@ -2349,7 +2098,7 @@ function Dashboard({
                 return (
                   <div className="recent-item" key={p.id}>
                     <div className={`platform-mini ${p.platform === 'LeetCode' ? 'mini-lc' : 'mini-cf'}`}>
-                      {p.platform === 'LeetCode' ? 'L' : p.platform === 'Codeforces' ? 'C' : p.platform[0]}
+                      {p.platform === 'LeetCode' ? 'L' : 'C'}
                     </div>
                     <div className="recent-title">
                       <b>
@@ -2475,13 +2224,12 @@ function ActivityHeatmap({ problems }) {
 
 function SettingsPage({
   settings,
+  user,
   syncing,
   syncMessage,
   syncError,
   onSaveHandle,
   syncProfile,
-  openAddPlatformModal,
-  removePlatform,
   disconnectHandle,
   sidebarPlatforms,
   onOpenWizard,
@@ -2490,10 +2238,56 @@ function SettingsPage({
   onChangeDailyCap,
 }) {
   const [draftHandles, setDraftHandles] = useState(() => ({ ...(settings.handles || {}) }));
+  const [verifyingPlatform, setVerifyingPlatform] = useState(null);
+  const [verificationCode, setVerificationCode] = useState('');
+  const [verificationDraft, setVerificationDraft] = useState('');
+  const [verificationBusy, setVerificationBusy] = useState(false);
+  const [verificationError, setVerificationError] = useState('');
+  const handlesLocked = Boolean(user && settings.handlesLocked);
 
   useEffect(() => {
     setDraftHandles({ ...(settings.handles || {}) });
   }, [settings.handles]);
+
+  const startVerification = (platform) => {
+    setVerifyingPlatform(platform);
+    setVerificationCode(generateOwnershipCode());
+    setVerificationDraft((settings.handles?.[platform] || '').trim());
+    setVerificationError('');
+  };
+
+  const cancelVerification = () => {
+    setVerifyingPlatform(null);
+    setVerificationCode('');
+    setVerificationDraft('');
+    setVerificationError('');
+  };
+
+  const verifyAndSave = async (platform) => {
+    const nextHandle = verificationDraft.trim();
+    if (!verificationCode || !nextHandle) {
+      setVerificationError('Enter a handle and use the generated verification code.');
+      return;
+    }
+    setVerificationBusy(true);
+    setVerificationError('');
+    try {
+      const verified = await verifyPlatformOwnership(platform, nextHandle, verificationCode);
+      if (!verified) {
+        setVerificationError(
+          `The code was not found on your ${platform} profile. Add "${verificationCode}" to your public profile and try again.`
+        );
+        return;
+      }
+      await onSaveHandle(platform, nextHandle);
+      setDraftHandles((prev) => ({ ...prev, [platform]: nextHandle }));
+      cancelVerification();
+    } catch (err) {
+      setVerificationError(err?.message || 'Ownership verification failed.');
+    } finally {
+      setVerificationBusy(false);
+    }
+  };
 
   return (
     <>
@@ -2501,7 +2295,7 @@ function SettingsPage({
         <div>
           <div className="eyebrow">ACCOUNTS & SOURCES</div>
           <h1>Settings</h1>
-          <p className="subhead">Manage connected handles, platforms, and workspace session.</p>
+          <p className="subhead">Manage your LeetCode and Codeforces handles and workspace session.</p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button className="secondary-btn" onClick={onOpenWizard}>
@@ -2519,53 +2313,104 @@ function SettingsPage({
             <div>
               <h2>Connected handles</h2>
               <p>
-                Each workspace binds to a single active handle per platform. Switching your Codeforces handle resets old
-                handle records cleanly.
+                Your handles are bound to your Google account and score only LeetCode and Codeforces. Updating a
+                locked handle requires ownership verification.
               </p>
             </div>
           </div>
 
+          {handlesLocked && (
+            <div className="handle-lock-note" style={{ marginBottom: 12 }}>
+              <Lock size={13} strokeWidth={1.6} />
+              <span>Handles are locked. Use “Verify to change” and place the generated code on your public profile.</span>
+            </div>
+          )}
+
           {sidebarPlatforms.map((platform) => {
             const committed = (settings.handles?.[platform] || '').trim();
-            const draft = draftHandles[platform] ?? '';
+            const verifying = verifyingPlatform === platform;
+            const locked = handlesLocked && !verifying;
+            const draft = verifying ? verificationDraft : draftHandles[platform] ?? '';
             const isDirty = draft.trim() !== committed;
-            const isSyncPlatform = platform === 'LeetCode' || platform === 'Codeforces';
 
             return (
               <form
-                className="handle-row"
+                className="handle-row settings-handle-row"
                 key={platform}
                 onSubmit={(e) => {
                   e.preventDefault();
-                  onSaveHandle(platform, draft);
+                  if (locked) return;
+                  if (verifying) verifyAndSave(platform);
+                  else onSaveHandle(platform, draft);
                 }}
               >
                 <div className={`platform-mini ${platform === 'LeetCode' ? 'mini-lc' : 'mini-cf'}`}>
-                  {platform === 'LeetCode' ? 'L' : platform === 'Codeforces' ? 'C' : platform[0]}
+                  {platform === 'LeetCode' ? 'L' : 'C'}
                 </div>
                 <label>
                   <b>
                     {platform} handle
                     {syncing === platform && <span style={{ color: '#3FB950', fontWeight: 400 }}> (Syncing…)</span>}
+                    {locked && (
+                      <span className="handle-locked-chip">
+                        <Lock size={9} strokeWidth={2} /> Locked
+                      </span>
+                    )}
                   </b>
                   <input
-                    value={draft}
-                    onChange={(e) => setDraftHandles((prev) => ({ ...prev, [platform]: e.target.value }))}
+                    value={verifying ? verificationDraft : draft}
+                    disabled={locked}
+                    readOnly={locked}
+                    onChange={(e) => {
+                      if (verifying) setVerificationDraft(e.target.value);
+                      else setDraftHandles((prev) => ({ ...prev, [platform]: e.target.value }));
+                    }}
                     placeholder={
                       platform === 'Codeforces' ? 'Single CF handle (e.g. tourist)' : `Your ${platform} username`
                     }
                   />
                 </label>
 
-                {isDirty ? (
+                {verifying ? (
+                  <div className="handle-verify-actions">
+                    <button
+                      type="button"
+                      className="secondary-btn compact-btn"
+                      onClick={cancelVerification}
+                      disabled={verificationBusy}
+                    >
+                      Cancel
+                    </button>
+                    <button type="submit" className="primary-btn compact-btn" disabled={verificationBusy}>
+                      {verificationBusy ? 'Verifying…' : 'Verify & Save'}
+                    </button>
+                  </div>
+                ) : locked ? (
+                  <div className="handle-verify-actions">
+                    <button type="button" className="secondary-btn compact-btn" onClick={() => startVerification(platform)}>
+                      <ShieldCheck size={12} strokeWidth={1.6} /> Verify to change
+                    </button>
+                    {committed && (
+                      <button
+                        type="button"
+                        className="secondary-btn compact-btn"
+                        onClick={() => syncProfile(platform, { overrideHandle: committed, forceRefresh: true })}
+                        disabled={syncing === platform}
+                      >
+                        <RefreshCw size={12} strokeWidth={1.5} className={syncing === platform ? 'spin' : ''} />
+                        {syncing === platform ? 'Syncing…' : 'Sync'}
+                      </button>
+                    )}
+                  </div>
+                ) : isDirty ? (
                   <button type="submit" className="primary-btn compact-btn" disabled={syncing === platform}>
-                    {isSyncPlatform ? 'Save & Sync' : 'Save'}
+                    Save & Sync
                   </button>
-                ) : isSyncPlatform && committed ? (
+                ) : committed ? (
                   <button
                     type="button"
                     className="secondary-btn compact-btn"
-                    onClick={() => syncProfile(platform, { overrideHandle: committed })}
+                    onClick={() => syncProfile(platform, { overrideHandle: committed, forceRefresh: true })}
                     disabled={syncing === platform}
                   >
                     <RefreshCw size={12} strokeWidth={1.5} className={syncing === platform ? 'spin' : ''} />
@@ -2573,7 +2418,7 @@ function SettingsPage({
                   </button>
                 ) : null}
 
-                {committed && (
+                {committed && !verifying && (
                   <button
                     type="button"
                     className="icon-btn danger-hover"
@@ -2583,6 +2428,21 @@ function SettingsPage({
                     <Trash2 size={14} strokeWidth={1.5} />
                   </button>
                 )}
+
+                {verifying && (
+                  <div className="handle-verify-panel">
+                    <div className="handle-verify-code">
+                      <small>Verification code</small>
+                      <code>{verificationCode}</code>
+                    </div>
+                    <p>
+                      Add <b>{verificationCode}</b> to your{' '}
+                      {platform === 'Codeforces' ? 'Codeforces first or last name' : 'LeetCode About Me or real name'},
+                      then press Verify &amp; Save. You can remove it afterwards.
+                    </p>
+                    {verificationError && <div className="sync-message error">{verificationError}</div>}
+                  </div>
+                )}
               </form>
             );
           })}
@@ -2590,43 +2450,13 @@ function SettingsPage({
           {syncMessage && <div className={`sync-message ${syncError ? 'error' : ''}`}>{syncMessage}</div>}
         </section>
 
-        <section className="panel settings-panel platforms-settings">
-          <div className="panel-heading">
-            <div>
-              <h2>Platforms</h2>
-              <p>Add platforms with dedicated dashboards or remove custom ones.</p>
-            </div>
-            <button className="primary-btn compact-btn" onClick={openAddPlatformModal}>
-              <Plus size={13} strokeWidth={1.5} /> Add Platform
-            </button>
-          </div>
-          <div className="platform-chips">
-            {sidebarPlatforms.map((p) => (
-              <span className="platform-chip" key={p} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                {p}
-                {p !== 'LeetCode' && p !== 'Codeforces' && (
-                  <button
-                    type="button"
-                    className="icon-btn danger-hover"
-                    style={{ padding: 2 }}
-                    title={`Remove ${p}`}
-                    onClick={() => removePlatform(p)}
-                  >
-                    <X size={12} strokeWidth={1.5} />
-                  </button>
-                )}
-              </span>
-            ))}
-          </div>
-        </section>
-
         <section className="panel settings-panel review-cap-panel">
           <div className="panel-heading">
             <div>
               <h2>Daily review cap</h2>
               <p>
-                Control how many problems enter today's spaced-repetition queue. Historical syncs wait in the backlog
-                and drip in over time instead of flooding the queue.
+                Choose how many Stage 1–4 checkpoints appear each day. Missed reviews roll forward quietly to the next
+                day — they never create a red alert.
               </p>
             </div>
             <span className="review-cap-value">{dailyCap} / day</span>
@@ -2652,8 +2482,8 @@ function SettingsPage({
           <div className="review-cap-hint">
             <Clock size={13} strokeWidth={1.5} />
             <span>
-              Today's queue reserves one slot for the oldest backlog problem. The rest is filled newest-first, with
-              Medium/Hard winning ties over Easy warmups.
+              New LeetCode and Codeforces solves enter Stage 1 immediately and join today's queue. Due weekly and
+              monthly checkpoints share the same daily cap.
             </span>
           </div>
         </section>
@@ -2765,7 +2595,7 @@ function NotesModal({ problem: p, close, remove, saveNotes, saveInsight, openPra
     try {
       const next = await generateProblemInsight(p);
       setInsight(next);
-      setRegenerateCount(prev => prev + 1);
+      setRegenerateCount((prev) => prev + 1);
       if (saveInsight) await saveInsight(p, next);
     } catch (err) {
       setAiError(err?.message || 'Solution summary is unavailable right now.');
@@ -2778,10 +2608,9 @@ function NotesModal({ problem: p, close, remove, saveNotes, saveInsight, openPra
     setAiLoading(true);
     setAiError('');
     try {
-      // Force a fresh generation with different model selection
       const next = await generateProblemInsight(p, { forceNew: true });
       setInsight(next);
-      setRegenerateCount(prev => prev + 1);
+      setRegenerateCount((prev) => prev + 1);
       if (saveInsight) await saveInsight(p, next);
     } catch (err) {
       setAiError(`Retry failed: ${err?.message || 'Please check your API keys and try again.'}`);
@@ -2794,17 +2623,17 @@ function NotesModal({ problem: p, close, remove, saveNotes, saveInsight, openPra
     setAiLoading(true);
     setAiError('');
     try {
-      // Generate a more concise executive summary
       const summary = await generateProblemInsight(p, { summaryMode: true });
-      setInsight(prev => ({
+      setInsight((prev) => ({
         ...prev,
         executiveSummary: summary.executiveSummary || 'No executive summary available.',
         generatedAt: new Date().toISOString(),
       }));
-      if (saveInsight) await saveInsight(p, {
-        ...p.aiInsight,
-        executiveSummary: summary.executiveSummary,
-      });
+      if (saveInsight)
+        await saveInsight(p, {
+          ...p.aiInsight,
+          executiveSummary: summary.executiveSummary,
+        });
     } catch (err) {
       setAiError(`Summary generation failed: ${err?.message || 'Try again later.'}`);
     } finally {
@@ -2812,8 +2641,6 @@ function NotesModal({ problem: p, close, remove, saveNotes, saveInsight, openPra
     }
   };
 
-  // First open of a problem without a cached summary generates it once in the
-  // background and saves it permanently. Later opens make zero API calls.
   useEffect(() => {
     if (hasInsight || autoInsightRequestedRef.current) return;
     autoInsightRequestedRef.current = true;
@@ -2919,28 +2746,24 @@ function NotesModal({ problem: p, close, remove, saveNotes, saveInsight, openPra
                   </span>
                   <div className="ai-insight-actions">
                     {regenerateCount > 0 && (
-                      <button 
-                        className="tertiary-btn compact-btn" 
-                        onClick={retryWithAlternateModel} 
+                      <button
+                        className="tertiary-btn compact-btn"
+                        onClick={retryWithAlternateModel}
                         disabled={aiLoading}
                         title="Retry with alternate AI model"
                       >
                         <RefreshCw size={11} strokeWidth={1.5} className={aiLoading ? 'spin' : ''} /> Alternate
                       </button>
                     )}
-                    <button 
-                      className="tertiary-btn compact-btn" 
-                      onClick={generateExecutiveSummary} 
+                    <button
+                      className="tertiary-btn compact-btn"
+                      onClick={generateExecutiveSummary}
                       disabled={aiLoading}
                       title="Generate executive summary"
                     >
                       <FileText size={11} strokeWidth={1.5} /> Summary
                     </button>
-                    <button 
-                      className="secondary-btn compact-btn" 
-                      onClick={generateInsight} 
-                      disabled={aiLoading}
-                    >
+                    <button className="secondary-btn compact-btn" onClick={generateInsight} disabled={aiLoading}>
                       <RefreshCw size={12} strokeWidth={1.5} className={aiLoading ? 'spin' : ''} /> Regenerate
                     </button>
                   </div>
@@ -2954,11 +2777,7 @@ function NotesModal({ problem: p, close, remove, saveNotes, saveInsight, openPra
               </div>
             ) : (
               <div className="ai-insight-empty">
-                <Sparkles
-                  size={22}
-                  strokeWidth={1.4}
-                  className={aiLoading ? 'spin' : ''}
-                />
+                <Sparkles size={22} strokeWidth={1.4} className={aiLoading ? 'spin' : ''} />
                 <b>{aiLoading ? 'Generating solution summary…' : 'Solution summary unavailable right now'}</b>
                 <p>
                   {aiLoading

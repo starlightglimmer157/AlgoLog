@@ -6,13 +6,9 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  Clock,
   Flame,
   GraduationCap,
-  History,
-  Layers,
   Play,
-  Plus,
   Trophy,
   X,
 } from 'lucide-react';
@@ -41,48 +37,54 @@ function difficultyBadgeClass(difficulty) {
 export function RevisionQueueView({
   problems,
   dailyCap = 5,
-  extraPulled = 0,
-  onPullMore,
   onRateRevision,
   onStartRevisionPractice,
   onOpenNotes,
   onAddProblem,
 }) {
   const uniqueProblems = useMemo(() => deduplicateProblems(problems), [problems]);
-  const queueData = useMemo(
-    () => buildReviewQueue(uniqueProblems, { dailyCap, extraPulled }),
-    [uniqueProblems, dailyCap, extraPulled]
-  );
+  const queueData = useMemo(() => {
+    const built = buildReviewQueue(uniqueProblems, { dailyCap });
+    if (built && Array.isArray(built.queue)) return built;
+    return {
+      todayStr: getTodayStr(),
+      dailyCap,
+      target: dailyCap,
+      queue: [],
+      completedToday: [],
+      newToday: [],
+      dueReviews: [],
+      scheduledCount: 0,
+      completedCount: 0,
+      remainingCount: 0,
+    };
+  }, [uniqueProblems, dailyCap]);
 
   const {
     queue,
     target,
     completedCount,
     remainingCount,
-    scheduledRemaining,
-    activeOverdueCount,
-    hasMoreCandidates,
     dailyCap: activeCap,
   } = queueData;
 
   const [activeBucket, setActiveBucket] = useState('queue');
 
-  // Live stage visibility: the cap still owns the daily queue, but every stage
-  // bucket (and the backlog / mastered pool) stays inspectable with real counts.
   const buckets = useMemo(() => getReviewStageBuckets(uniqueProblems), [uniqueProblems]);
 
   const bucketTabs = useMemo(
     () => [
       {
         id: 'queue',
-        label: "Today's Queue",
+        label: "Today's 24h Queue",
         count: queue.length,
-        title: "Today's queue",
-        subtitle: `Capped at ${activeCap} problem${activeCap === 1 ? '' : 's'} per day.`,
+        title: "Today's 24h queue",
+        subtitle: `Capped at ${activeCap} problem${activeCap === 1 ? '' : 's'} per day. New solves enter here first.`,
       },
-      ...buckets.stages.map((stage, index) => ({
-        id: `stage-${index}`,
-        label: `${stage.tabLabel} · Stage ${index + 1}`,
+      // Skip Stage 1 (24h) — unified with Today's Queue above so there is never an unbounded 122 counter.
+      ...buckets.stages.slice(1).map((stage, index) => ({
+        id: `stage-${index + 2}`,
+        label: `${stage.tabLabel} · Stage ${index + 2}`,
         count: stage.count,
         title: stage.title,
         subtitle: stage.subtitle,
@@ -103,12 +105,11 @@ export function RevisionQueueView({
     activeBucket === 'mastered'
       ? buckets.mastered.problems
       : activeBucket.startsWith('stage-')
-      ? buckets.stages[Number(activeBucket.split('-')[1])]?.problems || []
+      ? buckets.stages[Number(activeBucket.split('-')[1]) - 1]?.problems || []
       : [];
 
   const progressPct = target > 0 ? Math.min(100, Math.round((completedCount / target) * 100)) : 0;
   const targetComplete = completedCount > 0 && remainingCount === 0;
-  const canPullMore = targetComplete && hasMoreCandidates && typeof onPullMore === 'function';
 
   return (
     <div className="revision-hub-wrap">
@@ -117,14 +118,9 @@ export function RevisionQueueView({
           <div className="eyebrow">DAILY SPACED REPETITION</div>
           <h1>Today's review queue</h1>
           <p className="subhead">
-            {activeCap} LeetCode problems per day, filled in strict solve order: due reviews first, then your most
-            recent solves. Cadence runs 24 hours → 1 week → 2 weeks → 1 month → Mastered.
-            Codeforces problems never enter this queue.
+            A calm {activeCap}-problem daily cap across LeetCode and Codeforces. New solves enter Stage 1 at 24 hours,
+            then roll through 1 week, 2 weeks, and 1 month. Missed checkpoints simply move to the next day.
           </p>
-        </div>
-        <div className="review-count">
-          <Flame size={15} strokeWidth={1.5} color="#D29922" />
-          <span>{remainingCount} due today</span>
         </div>
       </div>
 
@@ -135,15 +131,6 @@ export function RevisionQueueView({
             <b>
               {completedCount} / {target} completed today
             </b>
-          </div>
-          <div className="review-progress-stats">
-            <span>
-              <Layers size={12} strokeWidth={1.5} /> {scheduledRemaining} scheduled
-            </span>
-            <span>
-              <Clock size={12} strokeWidth={1.5} /> {activeOverdueCount} overdue
-            </span>
-            <span>Cap {activeCap}/day</span>
           </div>
         </div>
         <div className="review-progress-track">
@@ -170,9 +157,7 @@ export function RevisionQueueView({
       {targetComplete && (
         <div className="review-complete-banner">
           <CheckCircle2 size={15} strokeWidth={1.5} />
-          <span>
-            Today's {target}-problem queue is complete. {scheduledRemaining} scheduled problems remain.
-          </span>
+          <span>You're all caught up for today. Anything left simply rolls into tomorrow.</span>
         </div>
       )}
 
@@ -214,7 +199,7 @@ export function RevisionQueueView({
                     {p.difficulty || 'Unrated'}
                   </i>
                   <div className="stage-bucket-actions">
-                    <button className="secondary-btn compact-btn" onClick={() => onOpenNotes(p)}>
+                    <button className="secondary-btn compact-btn" onClick={() => onOpenNotes?.(p)}>
                       Notes
                       {hasProblemNotes(p) && <i className="notes-dot" title="Saved notes or AI insight" />}
                     </button>
@@ -252,10 +237,12 @@ export function RevisionQueueView({
             );
             const stageMeta = REVIEW_STAGES[stageIndex];
             const reason =
-              p.queueSource === 'overdue'
-                ? { label: `Stage ${stageIndex + 1} · ${stageMeta.tabLabel}`, cls: 'overdue' }
+              p.queueSource === 'new'
+                ? { label: 'New today · 24h', cls: 'scheduled' }
+                : p.queueSource === 'due'
+                ? { label: `Stage ${stageIndex + 1} · ${stageMeta.tabLabel}`, cls: 'scheduled' }
                 : p.queueSource === 'scheduled'
-                ? { label: 'Scheduled', cls: 'scheduled' }
+                ? { label: '24h Queue', cls: 'scheduled' }
                 : p.queueSource === 'completed'
                 ? { label: 'Reviewed Today', cls: 'completed' }
                 : null;
@@ -302,7 +289,7 @@ export function RevisionQueueView({
                       {p.difficulty || 'Unrated'}
                     </i>
                     <div className="review-card-actions">
-                      <button className="secondary-btn compact-btn" onClick={() => onOpenNotes(p)}>
+                      <button className="secondary-btn compact-btn" onClick={() => onOpenNotes?.(p)}>
                         Notes
                         {hasProblemNotes(p) && <i className="notes-dot" title="Saved notes or AI insight" />}
                       </button>
@@ -346,15 +333,6 @@ export function RevisionQueueView({
               </article>
             );
           })}
-
-          {canPullMore && (
-            <div className="review-pull-row">
-              <button className="secondary-btn" onClick={onPullMore}>
-                <Plus size={13} strokeWidth={1.5} /> Pull 3 more from scheduled
-              </button>
-              <span>{scheduledRemaining} scheduled problems still waiting</span>
-            </div>
-          )}
         </div>
       )}
     </div>
@@ -365,11 +343,12 @@ export function ActivityAndRevisionCalendar({
   problems,
   month,
   setMonth,
+  dailyCap = 5,
   onOpenNotes,
   onPractice,
   onStartRevisionPractice,
 }) {
-  const [calendarMode, setCalendarMode] = useState('both'); // 'both' | 'solved' | 'revisions'
+  const [calendarMode, setCalendarMode] = useState('both'); // 'both' | 'solved'
   const [selectedDay, setSelectedDay] = useState(getTodayStr());
 
   const uniqueProblems = useMemo(() => deduplicateProblems(problems), [problems]);
@@ -385,36 +364,44 @@ export function ActivityAndRevisionCalendar({
     const sMap = {};
     const rMap = {};
     const todayStr = getTodayStr();
-    
+    const queueData = buildReviewQueue(uniqueProblems, { dailyCap });
+    const todaysQueue = Array.isArray(queueData?.queue) ? queueData.queue : [];
+    const todaysIds = new Set(todaysQueue.map((p) => p.id));
+
     uniqueProblems.forEach((p) => {
-      if (p.solvedAt) {
-        (sMap[p.solvedAt] ??= []).push(p);
-      }
+      if (p.solvedAt) (sMap[p.solvedAt] ??= []).push(p);
       const state = getProblemRevisionState(p);
-      if (state.nextReviewDate) {
-        // Project overdue reviews onto today's date
-        const displayDate = state.nextReviewDate < todayStr ? todayStr : state.nextReviewDate;
-        (rMap[displayDate] ??= []).push({
+      // Future checkpoints appear on their scheduled date; past unreviewed items
+      // roll into today's capped queue rather than sitting on expired dates.
+      if (state.nextReviewDate && state.nextReviewDate > todayStr && !todaysIds.has(p.id)) {
+        const stageIdx = Math.min(REVIEW_STAGES.length - 1, Math.max(0, Number(state.reviewStage) || 0));
+        (rMap[state.nextReviewDate] ??= []).push({
           ...p,
           ...state,
-          stageMeta: REVIEW_STAGES[state.reviewStage],
-          isProjected: state.nextReviewDate < todayStr, // Flag for visual distinction
+          stageMeta: REVIEW_STAGES[stageIdx],
         });
       }
     });
+
+    if (todaysQueue.length > 0) {
+      rMap[todayStr] = todaysQueue.map((p) => {
+        const stageIdx = Math.min(REVIEW_STAGES.length - 1, Math.max(0, Number(p.reviewStage) || 0));
+        return {
+          ...p,
+          stageMeta: REVIEW_STAGES[stageIdx],
+        };
+      });
+    }
+
     return { solvedByDate: sMap, revisionsByDate: rMap };
-  }, [uniqueProblems]);
+  }, [uniqueProblems, dailyCap]);
 
   const monthSolvedCount = Object.entries(solvedByDate)
     .filter(([d]) => d.startsWith(monthPrefix))
     .reduce((n, [, list]) => n + list.length, 0);
 
-  const monthRevisionCount = Object.entries(revisionsByDate)
-    .filter(([d]) => d.startsWith(monthPrefix))
-    .reduce((n, [, list]) => n + list.length, 0);
-
   const selectedSolved = solvedByDate[selectedDay] || [];
-  const selectedRevisions = revisionsByDate[selectedDay] || [];
+  const selectedRevisions = (revisionsByDate[selectedDay] || []).slice(0, dailyCap);
 
   return (
     <>
@@ -423,20 +410,17 @@ export function ActivityAndRevisionCalendar({
           <div className="eyebrow">SOLVE HISTORY & REVISION SCHEDULE</div>
           <h1>Activity calendar</h1>
           <p className="subhead">
-            See every problem you solved by date alongside your upcoming 24-hour, 1-week, 2-week, and 1-month
-            revision checkpoints.
+            See every problem you solved alongside the daily revision checkpoints. Each day shows at most your
+            {` ${dailyCap}-problem `}cap so the schedule stays calm.
           </p>
         </div>
 
         <div className="calendar-mode-toggle panel">
           <button className={calendarMode === 'both' ? 'active' : ''} onClick={() => setCalendarMode('both')}>
-            All Activity
+            All activity
           </button>
           <button className={calendarMode === 'solved' ? 'active' : ''} onClick={() => setCalendarMode('solved')}>
-            Solved ({monthSolvedCount})
-          </button>
-          <button className={calendarMode === 'revisions' ? 'active' : ''} onClick={() => setCalendarMode('revisions')}>
-            Revisions ({monthRevisionCount})
+            Solved
           </button>
         </div>
       </div>
@@ -446,9 +430,7 @@ export function ActivityAndRevisionCalendar({
           <div className="calendar-head">
             <div>
               <h2>{month.toLocaleDateString('en', { month: 'long', year: 'numeric' })}</h2>
-              <span>
-                {monthSolvedCount} solved · {monthRevisionCount} revisions scheduled
-              </span>
+              <span>{monthSolvedCount} solved this month</span>
             </div>
             <div className="month-nav">
               <button onClick={() => setMonth(new Date(year, m - 1, 1))} aria-label="Previous month">
@@ -473,10 +455,7 @@ export function ActivityAndRevisionCalendar({
               <i className="legend-dot solved" /> Solved on date
             </span>
             <span>
-              <i className="legend-dot rev" /> Scheduled revision
-            </span>
-            <span>
-              <i className="legend-dot projected-overdue" /> Overdue (projected to today)
+              <i className="legend-dot rev" /> Revision checkpoint
             </span>
           </div>
 
@@ -493,8 +472,9 @@ export function ActivityAndRevisionCalendar({
               const valid = dayOffset > 0 && dayOffset <= days;
               const num = cellDateObj.getDate();
 
-              const solvedItems = calendarMode !== 'revisions' ? solvedByDate[date] || [] : [];
-              const revItems = calendarMode !== 'solved' ? revisionsByDate[date] || [] : [];
+              const solvedItems = solvedByDate[date] || [];
+              const allRevItems = calendarMode !== 'solved' ? revisionsByDate[date] || [] : [];
+              const revItems = allRevItems.slice(0, dailyCap);
               const isSelected = selectedDay === date;
 
               return (
@@ -508,7 +488,7 @@ export function ActivityAndRevisionCalendar({
                   <div className="cal-day-top">
                     <span>{num}</span>
                     {revItems.length > 0 && (
-                      <em className="cal-rev-count" title={`${revItems.length} revisions`}>
+                      <em className="cal-rev-count" title={`${revItems.length} revision checkpoints`}>
                         ↻{revItems.length}
                       </em>
                     )}
@@ -531,14 +511,14 @@ export function ActivityAndRevisionCalendar({
                   {revItems.slice(0, 2).map((p) => (
                     <button
                       key={`r-${p.id}`}
-                      className={`calendar-problem revision-pill ${p.isProjected ? 'projected-overdue' : ''}`}
-                      title={`${p.isProjected ? 'Overdue ' : ''}Revise (${p.stageMeta?.badge}): ${p.title}`}
+                      className="calendar-problem revision-pill"
+                      title={`Revise (${p.stageMeta?.badge || '24h'}): ${p.title}`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        onStartRevisionPractice(p);
+                        (onStartRevisionPractice || onPractice)?.(p);
                       }}
                     >
-                      {p.isProjected ? '⚠️ ' : '↻ '}{p.title}
+                      ↻ {p.title}
                     </button>
                   ))}
 
@@ -577,7 +557,7 @@ export function ActivityAndRevisionCalendar({
                     </small>
                   </div>
                   <div className="inspector-actions">
-                    <button className="secondary-btn compact-btn" onClick={() => onOpenNotes(p)}>
+                    <button className="secondary-btn compact-btn" onClick={() => onOpenNotes?.(p)}>
                       Notes
                       {hasProblemNotes(p) && <i className="notes-dot" title="Saved notes or AI insight" />}
                     </button>
@@ -595,19 +575,22 @@ export function ActivityAndRevisionCalendar({
 
           <div className="inspector-section">
             <h4>
-              <CalendarDays size={14} strokeWidth={1.5} color="#D29922" /> Scheduled Revisions (
+              <CalendarDays size={14} strokeWidth={1.5} color="#D29922" /> Revision checkpoints (
               {selectedRevisions.length})
             </h4>
             {selectedRevisions.length === 0 ? (
-              <p className="muted-copy">No revisions scheduled for this date.</p>
+              <p className="muted-copy">No revision checkpoints on this date.</p>
             ) : (
               selectedRevisions.map((p) => (
                 <div key={p.id} className="inspector-item">
                   <div>
                     <b>{p.title}</b>
-                    <small>{p.stageMeta?.title}</small>
+                    <small>{p.stageMeta?.title || 'Stage 1 · 24 Hours'}</small>
                   </div>
-                  <button className="primary-btn compact-btn" onClick={() => onStartRevisionPractice(p)}>
+                  <button
+                    className="primary-btn compact-btn"
+                    onClick={() => (onStartRevisionPractice || onPractice)?.(p)}
+                  >
                     <Play size={12} strokeWidth={1.5} /> Revise
                   </button>
                 </div>

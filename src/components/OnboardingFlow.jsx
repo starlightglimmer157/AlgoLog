@@ -6,12 +6,19 @@ import {
   Check,
   Command,
   Loader2,
+  Lock,
   LogOut,
+  ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import GradientASCII from './ui/GradientASCII';
 import Hero38 from './ui/hero-38';
 import { normalizeCodeforcesHandle } from '../utils/codeforces';
+import {
+  generateOwnershipCode,
+  verifyCodeforcesOwnership,
+  verifyLeetCodeOwnership,
+} from '../utils/handleVerification';
 
 // AlgoLog ramp: a deeper teal-sage light that fades into the slate canvas.
 // Ordered from the brightest light to the darkest, matching the shader's tone
@@ -75,6 +82,10 @@ export default function OnboardingFlow({
   const [cfHandle, setCfHandle] = useState(settings.handles?.Codeforces || '');
   const [localError, setLocalError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  const [verificationCode, setVerificationCode] = useState('');
+  const [verificationBusy, setVerificationBusy] = useState(false);
+  const [verificationResult, setVerificationResult] = useState(null);
+  const handlesLocked = Boolean(user && settings.handlesLocked);
 
   useEffect(() => {
     setLcHandle(settings.handles?.LeetCode || '');
@@ -130,6 +141,26 @@ export default function OnboardingFlow({
     }
   };
 
+  const verifyOwnership = async () => {
+    if (!verificationCode || verificationBusy) return;
+    setVerificationBusy(true);
+    setVerificationResult(null);
+    try {
+      const cleanCf = cfHandle.trim() ? normalizeCodeforcesHandle(cfHandle) : '';
+      const [leetcode, codeforces] = await Promise.all([
+        lcHandle.trim()
+          ? verifyLeetCodeOwnership(lcHandle.trim(), verificationCode).catch(() => false)
+          : Promise.resolve(null),
+        cleanCf
+          ? verifyCodeforcesOwnership(cleanCf, verificationCode).catch(() => false)
+          : Promise.resolve(null),
+      ]);
+      setVerificationResult({ leetcode, codeforces });
+    } finally {
+      setVerificationBusy(false);
+    }
+  };
+
   const handleProfilesFinish = async () => {
     setLocalError('');
     const cleanLc = lcHandle.trim();
@@ -146,6 +177,7 @@ export default function OnboardingFlow({
     await onSaveSettings({
       ...settings,
       handles: nextHandles,
+      handlesLocked: Boolean(user),
       onboardingComplete: true,
     });
 
@@ -320,6 +352,8 @@ export default function OnboardingFlow({
                       }}
                       placeholder="e.g. your_leetcode_id"
                       autoComplete="username"
+                      disabled={handlesLocked}
+                      readOnly={handlesLocked}
                     />
                     <small>Used for chronological solve history and difficulty analytics.</small>
                   </label>
@@ -335,10 +369,67 @@ export default function OnboardingFlow({
                       onKeyDown={(e) => e.key === 'Enter' && handleProfilesFinish()}
                       placeholder="e.g. your_cf_handle"
                       autoComplete="username"
+                      disabled={handlesLocked}
+                      readOnly={handlesLocked}
                     />
                     <small>Imports every accepted problem across contests and gyms.</small>
                   </label>
                 </div>
+
+                {handlesLocked ? (
+                  <div className="handle-lock-note">
+                    <Lock size={13} strokeWidth={1.6} />
+                    <span>Handles are locked to your Google account. Change them in Settings with ownership verification.</span>
+                  </div>
+                ) : user ? (
+                  <div className="ownership-verify">
+                    <div className="ownership-verify-head">
+                      <span>
+                        <ShieldCheck size={13} strokeWidth={1.6} /> Verify ownership (optional)
+                      </span>
+                      <small>Add the code to your Codeforces name or LeetCode About Me.</small>
+                    </div>
+                    {verificationCode ? (
+                      <div className="ownership-verify-row">
+                        <code>{verificationCode}</code>
+                        <button
+                          type="button"
+                          className="secondary-btn compact-btn"
+                          onClick={verifyOwnership}
+                          disabled={verificationBusy}
+                        >
+                          {verificationBusy ? <Loader2 size={12} className="spin" /> : <ShieldCheck size={12} strokeWidth={1.6} />}
+                          {verificationBusy ? 'Checking…' : 'Verify code'}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="secondary-btn compact-btn"
+                        onClick={() => {
+                          setVerificationCode(generateOwnershipCode());
+                          setVerificationResult(null);
+                        }}
+                      >
+                        Generate verification code
+                      </button>
+                    )}
+                    {verificationResult && (
+                      <div className="ownership-verify-result">
+                        {verificationResult.leetcode !== null && (
+                          <span className={verificationResult.leetcode ? 'ok' : 'pending'}>
+                            LeetCode {verificationResult.leetcode ? 'verified' : 'code not found yet'}
+                          </span>
+                        )}
+                        {verificationResult.codeforces !== null && (
+                          <span className={verificationResult.codeforces ? 'ok' : 'pending'}>
+                            Codeforces {verificationResult.codeforces ? 'verified' : 'code not found yet'}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : null}
 
                 {(localError || syncMessage) && (
                   <div className={`sync-message ${localError ? 'error' : ''}`}>{localError || syncMessage}</div>

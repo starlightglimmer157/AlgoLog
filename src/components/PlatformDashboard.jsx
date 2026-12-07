@@ -4,10 +4,14 @@ import {
   ArrowUpRight,
   Calendar,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   FileText,
   Flame,
+  Pencil,
   Play,
   RefreshCw,
+  Target,
   TrendingUp,
   Trophy,
 } from 'lucide-react';
@@ -16,10 +20,13 @@ import {
   compareProblemsChronological,
   computeCodeforcesTierBreakdown,
   deduplicateProblems,
+  evaluateMilestone,
   formatSolvedAtDisplay,
   getSafeProblemUrl,
   normalizeDifficultyBucket,
 } from '../utils/analytics';
+
+const PAGE_SIZE = 50;
 
 export default function PlatformDashboard({
   platform,
@@ -31,20 +38,43 @@ export default function PlatformDashboard({
   onSync,
   onOpenNotes,
   onOpenPractice,
+  milestone = null,
+  onOpenMilestone,
+  streak = 0,
   uid = null,
 }) {
   const [subTab, setSubTab] = useState('topics'); // 'topics' | 'chronological' | 'contests'
   const [sortAsc, setSortAsc] = useState(false);
+  const [page, setPage] = useState(1);
 
   useEffect(() => {
     setSubTab('topics');
     setSortAsc(false);
+    setPage(1);
   }, [platform]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [sortAsc]);
 
   const platProblems = useMemo(() => {
     const filtered = problems.filter((p) => p.platform === platform);
     return deduplicateProblems(filtered).sort((a, b) => compareProblemsChronological(a, b, sortAsc));
   }, [problems, platform, sortAsc]);
+
+  const pageCount = Math.max(1, Math.ceil(platProblems.length / PAGE_SIZE));
+  const safePage = Math.min(Math.max(1, page), pageCount);
+  const pageRows = platProblems.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
+  const milestoneProgress = useMemo(
+    () =>
+      evaluateMilestone(milestone, {
+        solved: platProblems.length,
+        cfRating: cfProfile?.rating || 0,
+        streak,
+      }),
+    [milestone, platProblems.length, cfProfile?.rating, streak]
+  );
 
   const breakdown = useMemo(() => {
     if (platform === 'Codeforces') {
@@ -86,7 +116,7 @@ export default function PlatformDashboard({
           )}
         </div>
         {(platform === 'LeetCode' || platform === 'Codeforces') && (
-          <button className="primary-btn" onClick={() => onSync(platform)} disabled={syncing === platform}>
+          <button className="primary-btn" onClick={() => onSync(platform, { forceRefresh: true })} disabled={syncing === platform}>
             <RefreshCw size={15} strokeWidth={1.6} className={syncing === platform ? 'spin' : ''} />
             {syncing === platform ? `Syncing ${platform}…` : `Sync ${platform}`}
           </button>
@@ -130,6 +160,60 @@ export default function PlatformDashboard({
           </div>
         </div>
       </div>
+
+      {/* Per-platform milestone */}
+      <section className="panel platform-milestone-panel">
+        <div className="platform-milestone-head">
+          <span className="milestone-badge">
+            <Target size={13} strokeWidth={1.5} /> {platform} milestone
+          </span>
+          {milestoneProgress && (
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ padding: 3 }}
+              title={`Edit ${platform} milestone`}
+              onClick={() => onOpenMilestone?.()}
+            >
+              <Pencil size={12} strokeWidth={1.5} />
+            </button>
+          )}
+        </div>
+
+        {milestoneProgress ? (
+          <>
+            <strong className="milestone-title">{milestoneProgress.title}</strong>
+            <div className="milestone-metrics">
+              <span className="mono-num">
+                <b>{milestoneProgress.current}</b> / {milestoneProgress.target} {milestoneProgress.unit}
+              </span>
+              <span className="mono-num milestone-pct">{milestoneProgress.pct}%</span>
+            </div>
+            <div className="progress-track">
+              <i
+                style={{ width: `${milestoneProgress.pct}%` }}
+                className={milestoneProgress.completed ? 'complete' : ''}
+              />
+            </div>
+            <p className="milestone-foot">
+              {milestoneProgress.completed
+                ? 'Milestone achieved — set the next one.'
+                : `${milestoneProgress.remaining} ${milestoneProgress.unit === 'rating' ? 'pts' : milestoneProgress.unit} remaining`}
+            </p>
+          </>
+        ) : (
+          <>
+            <p className="milestone-empty-copy">
+              {isCodeforces
+                ? 'Set a Codeforces target rating or target problems solved.'
+                : 'Set a LeetCode target problems solved.'}
+            </p>
+            <button type="button" className="secondary-btn compact-btn milestone-cta-btn" onClick={() => onOpenMilestone?.()}>
+              <Target size={12} strokeWidth={1.5} /> Set milestone
+            </button>
+          </>
+        )}
+      </section>
 
       {/* Sub-navigation */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 14 }}>
@@ -185,9 +269,10 @@ export default function PlatformDashboard({
               <span>ACTIONS</span>
             </div>
             {platProblems.length ? (
-              platProblems.map((p, index) => {
+              pageRows.map((p, index) => {
+                const globalIndex = (safePage - 1) * PAGE_SIZE + index;
                 const safeUrl = getSafeProblemUrl(p);
-                const chronoNum = sortAsc ? index + 1 : platProblems.length - index;
+                const chronoNum = sortAsc ? globalIndex + 1 : platProblems.length - globalIndex;
                 const solvedDate = formatSolvedAtDisplay(p, platform === 'LeetCode');
                 return (
                   <div className="problem-row static-row" key={p.id}>
@@ -261,6 +346,32 @@ export default function PlatformDashboard({
               </div>
             )}
           </div>
+
+          {platProblems.length > PAGE_SIZE && (
+            <div className="pagination-bar">
+              <span className="pagination-summary">
+                Page {safePage} of {pageCount} · {platProblems.length} problems
+              </span>
+              <div className="pagination-actions">
+                <button
+                  type="button"
+                  className="secondary-btn compact-btn"
+                  onClick={() => setPage((value) => Math.max(1, value - 1))}
+                  disabled={safePage <= 1}
+                >
+                  <ChevronLeft size={13} strokeWidth={1.6} /> Previous
+                </button>
+                <button
+                  type="button"
+                  className="secondary-btn compact-btn"
+                  onClick={() => setPage((value) => Math.min(pageCount, value + 1))}
+                  disabled={safePage >= pageCount}
+                >
+                  Next <ChevronRight size={13} strokeWidth={1.6} />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       ) : subTab === 'contests' && isCodeforces ? (
         <div className="panel problems-panel">

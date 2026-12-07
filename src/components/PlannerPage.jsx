@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
+  BookOpen,
   Check,
   ClipboardList,
   FileText,
@@ -10,24 +11,28 @@ import {
   Loader2,
   Play,
   RefreshCw,
+  Target,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import {
+  buildNeetCodePlan,
   computePlannerProgress,
+  detectNeetCodeRoadmap,
   extractPlanFromImage,
   extractPlanFromPdf,
   extractPlanFromSpreadsheet,
   extractPlanFromUrl,
+  leetcodeSlugFromUrl,
   plannerPracticeUrl,
 } from '../utils/planner';
 
 const SOURCE_TABS = [
-  { id: 'image', label: 'Image', icon: ImageIcon, accept: 'image/png,image/jpeg,image/webp' },
-  { id: 'pdf', label: 'PDF', icon: FileText, accept: 'application/pdf' },
-  { id: 'sheet', label: 'Excel / CSV', icon: ClipboardList, accept: '.xlsx,.xls,.csv' },
   { id: 'url', label: 'Website URL', icon: Link2, accept: '' },
+  { id: 'sheet', label: 'Excel / CSV', icon: ClipboardList, accept: '.xlsx,.xls,.csv' },
+  { id: 'pdf', label: 'PDF', icon: FileText, accept: 'application/pdf' },
+  { id: 'image', label: 'Image', icon: ImageIcon, accept: 'image/png,image/jpeg,image/webp' },
 ];
 
 function formatImportedDate(value) {
@@ -39,7 +44,23 @@ function formatImportedDate(value) {
   }
 }
 
-/** Compact active-plan card for the Dashboard. */
+function plannerItemToProblem(item) {
+  const url = plannerPracticeUrl(item);
+  return {
+    id: item.matchedProblemId || `plan-${item.id}`,
+    title: item.title,
+    platform: item.platform,
+    difficulty: item.difficulty || 'Unrated',
+    number: item.number || '',
+    url,
+    sourceId: item.platform === 'LeetCode' ? leetcodeSlugFromUrl(url) : undefined,
+    topics: item.topic ? [item.topic] : [],
+    notes: '',
+    savedCode: '',
+    savedLang: 'cpp',
+  };
+}
+
 export function PlannerProgressCard({ plan, problems, onOpen }) {
   const progress = useMemo(() => computePlannerProgress(plan, problems), [plan, problems]);
 
@@ -49,12 +70,12 @@ export function PlannerProgressCard({ plan, problems, onOpen }) {
         <div className="panel-heading">
           <div>
             <h2>Study plan</h2>
-            <p>Track an imported DSA roadmap</p>
+            <p>Track any DSA roadmap, link, sheet, PDF, or image</p>
           </div>
         </div>
         <div className="planner-mini-empty">
           <ClipboardList size={20} strokeWidth={1.4} />
-          <p>No active plan yet. Import a sheet from an image, PDF, spreadsheet or website.</p>
+          <p>No active plan yet. Paste any tracker URL or upload an Excel, PDF, or screenshot.</p>
           <button className="secondary-btn compact-btn" onClick={onOpen}>
             <Upload size={12} strokeWidth={1.6} /> Import a plan
           </button>
@@ -111,10 +132,94 @@ export function PlannerProgressCard({ plan, problems, onOpen }) {
   );
 }
 
-/** Full Planner workspace page. */
-export default function PlannerPage({ plan, problems, onSavePlan, onDeletePlan }) {
+export default function PlannerPage({ plan, problems, onSavePlan, onDeletePlan, onOpenPractice }) {
   const [importOpen, setImportOpen] = useState(false);
+  const [quickUrl, setQuickUrl] = useState('');
+  const [quickBusy, setQuickBusy] = useState(false);
+  const [quickError, setQuickError] = useState('');
+  const quickFileRef = useRef(null);
+
   const progress = useMemo(() => computePlannerProgress(plan, problems), [plan, problems]);
+
+  const nextUp = useMemo(
+    () => progress.items.filter((item) => !item.solved).slice(0, 3),
+    [progress.items]
+  );
+
+  const saveRoadmap = (variant) => {
+    const built = buildNeetCodePlan(variant);
+    onSavePlan?.({
+      id: `plan-${Date.now()}`,
+      name: built.name,
+      source: built.source,
+      createdAt: new Date().toISOString(),
+      items: built.items,
+    });
+    setQuickError('');
+  };
+
+  const handleQuickUrlConnect = async () => {
+    const trimmed = quickUrl.trim();
+    if (!trimmed) return;
+    const variant = detectNeetCodeRoadmap(trimmed);
+    if (variant) {
+      saveRoadmap(variant);
+      setQuickUrl('');
+      return;
+    }
+    setQuickBusy(true);
+    setQuickError('');
+    try {
+      const extracted = await extractPlanFromUrl(trimmed);
+      if (!extracted.items.length) throw new Error('No problems found on that link.');
+      onSavePlan?.({
+        id: `plan-${Date.now()}`,
+        name: extracted.name || 'Imported Web Plan',
+        source: `url · ${trimmed.slice(0, 80)}`,
+        createdAt: new Date().toISOString(),
+        items: extracted.items,
+      });
+      setQuickUrl('');
+    } catch (err) {
+      setQuickError(err?.message || 'Could not auto-connect that URL.');
+    } finally {
+      setQuickBusy(false);
+    }
+  };
+
+  const handleQuickFileUpload = async (file) => {
+    if (!file) return;
+    setQuickBusy(true);
+    setQuickError('');
+    try {
+      const name = (file.name || '').toLowerCase();
+      const type = (file.type || '').toLowerCase();
+      let extracted;
+      let kind = 'file';
+      if (type.startsWith('image/') || /\.(png|jpe?g|webp)$/.test(name)) {
+        extracted = await extractPlanFromImage(file);
+        kind = 'image';
+      } else if (type === 'application/pdf' || name.endsWith('.pdf')) {
+        extracted = await extractPlanFromPdf(file);
+        kind = 'pdf';
+      } else {
+        extracted = await extractPlanFromSpreadsheet(file);
+        kind = 'spreadsheet';
+      }
+      if (!extracted.items.length) throw new Error('No problems recognized in that file.');
+      onSavePlan?.({
+        id: `plan-${Date.now()}`,
+        name: extracted.name || file.name,
+        source: `${kind} · ${file.name}`,
+        createdAt: new Date().toISOString(),
+        items: extracted.items,
+      });
+    } catch (err) {
+      setQuickError(err?.message || 'Could not recognize problems from that file.');
+    } finally {
+      setQuickBusy(false);
+    }
+  };
 
   return (
     <>
@@ -125,7 +230,7 @@ export default function PlannerPage({ plan, problems, onSavePlan, onDeletePlan }
           <p className="subhead">
             {plan
               ? `${progress.total} imported problems · ${progress.completed} auto-matched to your solved log.`
-              : 'Import a DSA roadmap from an image, PDF, spreadsheet or website and track it against your solves.'}
+              : 'Connect any DSA roadmap URL, Excel/CSV sheet, PDF, or screenshot and auto-track every topic.'}
           </p>
         </div>
         <div className="planner-head-actions">
@@ -140,14 +245,122 @@ export default function PlannerPage({ plan, problems, onSavePlan, onDeletePlan }
         </div>
       </div>
 
+      <section className="panel neetcode-picker">
+        <div className="neetcode-picker-head">
+          <div>
+            <h2>
+              <BookOpen size={15} strokeWidth={1.6} /> Connect any tracker, sheet, PDF, or image
+            </h2>
+            <p>
+              Paste any roadmap link (Striver A2Z, NeetCode, Blind 75, GitHub list) or upload an Excel/CSV, PDF, or
+              screenshot. Your synced LeetCode and Codeforces solves match automatically.
+            </p>
+          </div>
+        </div>
+
+        <div className="neetcode-option-grid">
+          <div className="neetcode-url-option" style={{ gridColumn: '1 / -1' }}>
+            <input
+              type="url"
+              placeholder="Paste ANY tracker URL (Striver A2Z, NeetCode, Blind 75, blog, GitHub)…"
+              value={quickUrl}
+              disabled={quickBusy}
+              onChange={(e) => {
+                setQuickUrl(e.target.value);
+                setQuickError('');
+              }}
+              onKeyDown={(e) => e.key === 'Enter' && handleQuickUrlConnect()}
+            />
+            <button
+              type="button"
+              className="primary-btn compact-btn"
+              disabled={quickBusy || !quickUrl.trim()}
+              onClick={handleQuickUrlConnect}
+            >
+              {quickBusy ? <Loader2 size={12} className="spin" /> : <Link2 size={12} strokeWidth={1.6} />}
+              {quickBusy ? 'Connecting…' : 'Connect Link'}
+            </button>
+            <input
+              ref={quickFileRef}
+              type="file"
+              accept=".xlsx,.xls,.csv,.pdf,image/png,image/jpeg,image/webp"
+              hidden
+              onChange={(e) => {
+                handleQuickFileUpload(e.target.files?.[0]);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              className="secondary-btn compact-btn"
+              disabled={quickBusy}
+              onClick={() => quickFileRef.current?.click()}
+            >
+              <Upload size={12} strokeWidth={1.6} /> Upload Excel / PDF / Image
+            </button>
+          </div>
+
+          <button type="button" className="neetcode-option" onClick={() => saveRoadmap('150')} disabled={quickBusy}>
+            <Target size={16} strokeWidth={1.6} />
+            <b>NeetCode 150</b>
+            <small>Instant preset · 18 topics</small>
+          </button>
+          <button type="button" className="neetcode-option" onClick={() => saveRoadmap('250')} disabled={quickBusy}>
+            <Target size={16} strokeWidth={1.6} />
+            <b>NeetCode 250</b>
+            <small>Extended preset · 18 topics</small>
+          </button>
+        </div>
+
+        {quickError && <div className="sync-message error">{quickError}</div>}
+      </section>
+
+      {nextUp.length > 0 && (
+        <section className="panel planner-next-panel">
+          <div className="planner-group-head">
+            <h3>Next up</h3>
+            <span>{nextUp.length} unsolved</span>
+          </div>
+          <div className="planner-next-rows">
+            {nextUp.map((item) => {
+              const href = plannerPracticeUrl(item);
+              return (
+                <div className="planner-next-row" key={item.id}>
+                  <span className={`platform-mini ${item.platform === 'LeetCode' ? 'mini-lc' : 'mini-cf'}`}>
+                    {item.platform === 'LeetCode' ? 'L' : 'C'}
+                  </span>
+                  <span className="planner-next-meta">
+                    <b>{item.title}</b>
+                    <small>
+                      {item.topic} · {item.difficulty || 'Unrated'}
+                    </small>
+                  </span>
+                  <span className="planner-row-actions">
+                    <a className="secondary-btn compact-btn" href={href} target="_blank" rel="noreferrer">
+                      Open <ArrowUpRight size={12} strokeWidth={1.6} />
+                    </a>
+                    <button
+                      type="button"
+                      className="primary-btn compact-btn"
+                      onClick={() => onOpenPractice?.(plannerItemToProblem(item))}
+                    >
+                      <Play size={12} strokeWidth={1.6} /> Practice Arena
+                    </button>
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {!plan ? (
         <div className="panel planner-empty">
           <ClipboardList size={26} strokeWidth={1.4} />
           <b>No active plan</b>
           <p>
-            Bring any roadmap — a screenshot of a sheet, a PDF, an Excel export, or a website like a NeetCode or
-            Striver list. The planner extracts the rows and AlgoLog checks off everything you already solved on LeetCode
-            and Codeforces.
+            Bring any roadmap — a website link, an Excel/CSV sheet, a PDF, or a screenshot. The planner extracts every
+            topic and checks off everything you already solved on LeetCode and Codeforces.
           </p>
           <button className="primary-btn" onClick={() => setImportOpen(true)}>
             <Upload size={15} strokeWidth={1.5} /> Import DSA plan
@@ -180,10 +393,13 @@ export default function PlannerPage({ plan, problems, onSavePlan, onDeletePlan }
           {progress.groups.map((group) => (
             <section className="panel planner-group" key={group.topic}>
               <div className="planner-group-head">
-                <h3>{group.topic}</h3>
-                <span>
-                  {group.completed}/{group.items.length}
-                </span>
+                <h3>
+                  {group.topic}: {group.completed}/{group.items.length}
+                </h3>
+                <span>{Math.round((group.completed / group.items.length) * 100)}%</span>
+              </div>
+              <div className="progress-track planner-group-track">
+                <i style={{ width: `${Math.round((group.completed / group.items.length) * 100)}%` }} />
               </div>
               <div className="planner-rows">
                 {group.items.map((item) => {
@@ -253,7 +469,7 @@ export default function PlannerPage({ plan, problems, onSavePlan, onDeletePlan }
 }
 
 function ImportPlanModal({ existingPlan, onClose, onImport }) {
-  const [tab, setTab] = useState('image');
+  const [tab, setTab] = useState('url');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState(null);
@@ -285,6 +501,14 @@ function ImportPlanModal({ existingPlan, onClose, onImport }) {
 
   const ingestUrl = async () => {
     if (!url.trim()) return;
+    const variant = detectNeetCodeRoadmap(url.trim());
+    if (variant) {
+      const built = buildNeetCodePlan(variant);
+      setFileName('');
+      setError('');
+      setResult({ ...built, source: built.source });
+      return;
+    }
     setBusy(true);
     setError('');
     setResult(null);
@@ -341,7 +565,7 @@ function ImportPlanModal({ existingPlan, onClose, onImport }) {
           <div className="import-url">
             <input
               type="url"
-              placeholder="https://neetcode.io/roadmap"
+              placeholder="https://takeuforward.org/strivers-a2z-dsa-course/..."
               value={url}
               onChange={(e) => setUrl(e.target.value)}
               disabled={busy}

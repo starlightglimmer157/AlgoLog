@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "AlgoLog Sync Bridge",
-  "version": "1.3.0",
-  "description": "Syncs solved problems, submissions, and problem statements from LeetCode and Codeforces to AlgoLog.",
+  "version": "1.4.0",
+  "description": "Syncs solved problems, full Codeforces submission history (including private groups), and problem statements to AlgoLog.",
   "permissions": ["tabs", "scripting", "cookies"],
   "host_permissions": [
     "*://*.codeforces.com/*",

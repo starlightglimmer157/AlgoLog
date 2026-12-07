@@ -69,8 +69,16 @@ export function leetcodeSlugFromUrl(url) {
 
 export function codeforcesCodeFrom(value) {
   const text = String(value || '');
+  const groupMatch = text.match(
+    /codeforces\.com\/group\/[^/?#]+\/contest\/(\d{1,6})\/problem\/([a-z]\d?)/i
+  );
+  if (groupMatch) return `${groupMatch[1]}${groupMatch[2].toUpperCase()}`;
+  // Any contest/gym path, including EDU practice URLs
+  // (`/edu/course/…/practice/contest/307093/problem/A`).
+  const anywhere = text.match(/(?:contest|gym)\/(\d{1,6})\/problem\/([a-z]\d?)/i);
+  if (anywhere) return `${anywhere[1]}${anywhere[2].toUpperCase()}`;
   const fromUrl = text.match(
-    /codeforces\.com\/(?:problemset\/problem|contest)\/(\d{1,6})\/(?:problem\/)?([a-z]\d?)/i
+    /codeforces\.com\/(?:problemset\/problem|contest|gym)\/(\d{1,6})\/(?:problem\/)?([a-z]\d?)/i
   );
   if (fromUrl) return `${fromUrl[1]}${fromUrl[2].toUpperCase()}`;
   const bare = text.match(/^\s*(\d{1,6})\s*([a-z]\d?)\s*$/i);
@@ -80,13 +88,12 @@ export function codeforcesCodeFrom(value) {
 
 /**
  * Cross-match one imported planner row against the solved log.
- * Title is authoritative; URL slug, Codeforces contest+index and the LeetCode
- * problem number are the fallbacks for rows with renamed or prefixed titles.
+ * Stable identifiers (URL slug, Codeforces contest+index, LeetCode number) are
+ * tried before the title so two distinct problems sharing a title never match
+ * the wrong solve.
  */
 export function findSolvedMatch(item, lookup) {
   if (!item || !lookup) return null;
-  const titleKey = normalizeProblemTitle(item.title);
-  if (titleKey && lookup.byTitle.has(titleKey)) return lookup.byTitle.get(titleKey);
 
   const slug = leetcodeSlugFromUrl(item.url);
   if (slug && lookup.bySlug.has(slug)) return lookup.bySlug.get(slug);
@@ -94,14 +101,17 @@ export function findSolvedMatch(item, lookup) {
   const cfCode = codeforcesCodeFrom(item.url) || codeforcesCodeFrom(item.number);
   if (cfCode && lookup.byCfCode.has(cfCode)) return lookup.byCfCode.get(cfCode);
 
-  const titleSlug = slugify(item.title);
-  if (titleSlug && lookup.bySlug.has(titleSlug)) return lookup.bySlug.get(titleSlug);
-
   const number = String(item.number || '').trim();
   if (number && /^\d{1,4}$/.test(number)) {
     const isCf = /codeforces/i.test(item.platform || '') || /codeforces/i.test(item.url || '');
     if (!isCf && lookup.byLcNumber.has(number)) return lookup.byLcNumber.get(number);
   }
+
+  const titleKey = normalizeProblemTitle(item.title);
+  if (titleKey && lookup.byTitle.has(titleKey)) return lookup.byTitle.get(titleKey);
+
+  const titleSlug = slugify(item.title);
+  if (titleSlug && lookup.bySlug.has(titleSlug)) return lookup.bySlug.get(titleSlug);
 
   return null;
 }

@@ -1,9 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownUp,
   ArrowLeft,
   ArrowUpRight,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Code2,
   FileText,
   Play,
@@ -30,6 +32,32 @@ function samePlatform(value, target) {
 
 function problemHasNotes(problem) {
   return Boolean(String(problem?.notes || '').trim()) || Boolean(problem?.aiInsight?.coreTrick);
+}
+
+const PAGE_SIZE = 50;
+
+function PaginationBar({ page, pageCount, total, onPrev, onNext }) {
+  if (total <= PAGE_SIZE) return null;
+  return (
+    <div className="pagination-bar">
+      <span className="pagination-summary">
+        Page {page} of {pageCount} · {total} problems
+      </span>
+      <div className="pagination-actions">
+        <button type="button" className="secondary-btn compact-btn" onClick={onPrev} disabled={page <= 1}>
+          <ChevronLeft size={13} strokeWidth={1.6} /> Previous
+        </button>
+        <button
+          type="button"
+          className="secondary-btn compact-btn"
+          onClick={onNext}
+          disabled={page >= pageCount}
+        >
+          Next <ChevronRight size={13} strokeWidth={1.6} />
+        </button>
+      </div>
+    </div>
+  );
 }
 
 function PatternDifficultyRow({ difficulty = {} }) {
@@ -199,6 +227,8 @@ export default function PatternLibrary({
   const [categorizing, setCategorizing] = useState(false);
   const [categorizationProgress, setCategorizationProgress] = useState({ done: 0, total: 0 });
   const [showCategorizeButton, setShowCategorizeButton] = useState(true);
+  const [detailPage, setDetailPage] = useState(1);
+  const [searchPage, setSearchPage] = useState(1);
 
   const [internalFilter, setInternalFilter] = useState('All platforms');
   const [internalSearch, setInternalSearch] = useState('');
@@ -256,6 +286,22 @@ export default function PatternLibrary({
       return sortAscValue ? -cmp : cmp;
     });
   }, [detailPool, difficultyFilter, sortAscValue]);
+
+  useEffect(() => {
+    setDetailPage(1);
+  }, [activeCategoryId, activeTopicId, difficultyFilter, sortAscValue]);
+
+  useEffect(() => {
+    setSearchPage(1);
+  }, [searchValue, filterValue]);
+
+  const detailPageCount = Math.max(1, Math.ceil(detailProblems.length / PAGE_SIZE));
+  const safeDetailPage = Math.min(Math.max(1, detailPage), detailPageCount);
+  const detailRows = detailProblems.slice((safeDetailPage - 1) * PAGE_SIZE, safeDetailPage * PAGE_SIZE);
+
+  const searchPageCount = Math.max(1, Math.ceil(searchResults.length / PAGE_SIZE));
+  const safeSearchPage = Math.min(Math.max(1, searchPage), searchPageCount);
+  const searchRows = searchResults.slice((safeSearchPage - 1) * PAGE_SIZE, safeSearchPage * PAGE_SIZE);
 
   const backToCategories = () => {
     setActiveCategoryId(null);
@@ -414,11 +460,18 @@ export default function PatternLibrary({
             <div className="table-controls">{renderPlatformSelect()}</div>
           </div>
           <ProblemTable
-            rows={searchResults}
+            rows={searchRows}
             metaById={patternIndex.metaById}
             openNotes={openNotes}
             openPractice={openPractice}
             emptyLabel={`No problems match “${searchValue}”`}
+          />
+          <PaginationBar
+            page={safeSearchPage}
+            pageCount={searchPageCount}
+            total={searchResults.length}
+            onPrev={() => setSearchPage((v) => Math.max(1, v - 1))}
+            onNext={() => setSearchPage((v) => Math.min(searchPageCount, v + 1))}
           />
         </div>
       </>
@@ -503,11 +556,18 @@ export default function PatternLibrary({
             </div>
           </div>
           <ProblemTable
-            rows={detailProblems}
+            rows={detailRows}
             metaById={patternIndex.metaById}
             openNotes={openNotes}
             openPractice={openPractice}
             emptyLabel="No problems in this view"
+          />
+          <PaginationBar
+            page={safeDetailPage}
+            pageCount={detailPageCount}
+            total={detailProblems.length}
+            onPrev={() => setDetailPage((v) => Math.max(1, v - 1))}
+            onNext={() => setDetailPage((v) => Math.min(detailPageCount, v + 1))}
           />
         </div>
       </>

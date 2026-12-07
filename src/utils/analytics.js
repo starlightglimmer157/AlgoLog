@@ -48,7 +48,9 @@ export function getSafeProblemUrl(problem) {
   if (problem.platform === 'Codeforces' && problem.contestId) {
     const cId = Number(problem.contestId);
     const idx = problem.index || (problem.sourceId ? String(problem.sourceId).split('-').slice(1).join('-') : '');
+    const groupId = String(problem.groupId || '').trim();
     if (Number.isInteger(cId) && cId > 0 && idx) {
+      if (groupId) return `https://codeforces.com/group/${groupId}/contest/${cId}/problem/${idx}`;
       if (cId === 99999) return `https://codeforces.com/problemsets/acmsguru/problem/99999/${idx}`;
       if (cId >= 100000) return `https://codeforces.com/gym/${cId}/problem/${idx}`;
       return `https://codeforces.com/contest/${cId}/problem/${idx}`;
@@ -199,6 +201,38 @@ export function normalizeDifficultyBucket(difficulty) {
 }
 
 /**
+ * Stable identity for one Codeforces problem.
+ *
+ * Codeforces counts a problem once per `contestId + index` (gyms included).
+ * Private group / mashup entries can reuse a numeric contest id across
+ * different groups, so `groupId` is part of the identity when present.
+ * Titles and ratings are deliberately never used: two distinct problems may
+ * share a title, and unrated gym problems have no rating at all.
+ */
+export function getCodeforcesProblemKey(problem) {
+  if (!problem) return '';
+  const idx = String(problem.index || '').trim().toUpperCase();
+  const groupId = String(problem.groupId || problem.group || '').trim();
+  const numericContestId = Number(problem.contestId);
+
+  if (Number.isInteger(numericContestId) && numericContestId > 0 && idx) {
+    return groupId ? `group-${groupId}-${numericContestId}-${idx}` : `${numericContestId}-${idx}`;
+  }
+
+  const problemsetName = String(problem.problemsetName || '').trim().toLowerCase();
+  if (problemsetName && idx) {
+    return `${problemsetName}-${idx}`;
+  }
+
+  const sourceId = String(problem.sourceId || '').trim();
+  if (sourceId) return sourceId.toLowerCase();
+
+  // Last resort: preserve the record instead of collapsing every anonymous
+  // Codeforces row onto a shared fallback key.
+  return String(problem.id || '').trim().toLowerCase();
+}
+
+/**
  * Deduplicate problems for analytics safety (matching canonical ID or CF contestId+index).
  */
 export function deduplicateProblems(problems = []) {
@@ -207,13 +241,13 @@ export function deduplicateProblems(problems = []) {
     if (!p) continue;
     let key = p.id;
     if (p.platform === 'Codeforces') {
-      const cId = Number(p.contestId || (p.sourceId && String(p.sourceId).split('-')[0]));
-      const idx = (p.index || (p.sourceId && String(p.sourceId).split('-')[1]) || '').toUpperCase();
-      if (Number.isInteger(cId) && cId > 0 && idx) {
-        key = `cf:${cId}:${idx}`;
-      }
-    } else if (p.platform === 'LeetCode' && p.sourceId) {
-      key = `lc:${String(p.sourceId).toLowerCase()}`;
+      // Gym, mashup, and private group solves dedupe by their real identity,
+      // never by title or rating, so 44 accepted problems stay 44.
+      const cfKey = getCodeforcesProblemKey(p);
+      if (cfKey) key = `cf:${cfKey}`;
+    } else if (p.platform === 'LeetCode') {
+      const lcKey = p.sourceId || p.titleSlug || p.slug || '';
+      if (lcKey) key = `lc:${String(lcKey).toLowerCase()}`;
     }
 
     const existing = seen.get(key);
@@ -414,7 +448,7 @@ export function computeCurrentStreak(problems = []) {
 
 /**
  * Compute live progress for a user-configured milestone.
- * milestone: { type: 'solved' | 'cf_rating' | 'streak', target: number, title?: string, createdAt?: string }
+ * milestone: { type: 'solved' | 'cf_solved' | 'cf_rating' | 'streak', target: number, title?: string, createdAt?: string }
  */
 export function evaluateMilestone(milestone, stats) {
   if (!milestone || !Number(milestone.target)) return null;
@@ -429,6 +463,10 @@ export function evaluateMilestone(milestone, stats) {
     current = Number(stats.cfRating) || 0;
     unit = 'rating';
     defaultTitle = `Reach ${target} CF rating`;
+  } else if (type === 'cf_solved') {
+    current = Number(stats.solved) || 0;
+    unit = 'problems';
+    defaultTitle = `Solve ${target} Codeforces problems`;
   } else if (type === 'streak') {
     current = Number(stats.streak) || 0;
     unit = 'days';
